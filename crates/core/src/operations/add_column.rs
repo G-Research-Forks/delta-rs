@@ -15,6 +15,7 @@ use crate::kernel::{
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
 use crate::protocol::DeltaOperation;
+use crate::table::encryption::TableEncryption;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 
 /// Add new columns and/or nested fields to a table
@@ -27,6 +28,8 @@ pub struct AddColumnBuilder {
     log_store: LogStoreRef,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 impl AddColumnBuilder {
@@ -37,7 +40,13 @@ impl AddColumnBuilder {
             log_store,
             fields: None,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Specify the fields to be added
@@ -129,6 +138,7 @@ impl std::future::IntoFuture for AddColumnBuilder {
                 this.commit_properties,
                 actions,
                 operation,
+                this.encryption,
             )
             .await
         })

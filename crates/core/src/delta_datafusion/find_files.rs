@@ -288,6 +288,7 @@ async fn collect_matching_files(
     log_store: Option<&LogStoreRef>,
     predicate: Expr,
     file_column_name: &str,
+    encryption: &crate::table::encryption::TableEncryption,
 ) -> Result<Option<MatchingFilesScanSeed>> {
     let analysis = analyze_predicate_for_find_files(
         predicate,
@@ -307,7 +308,8 @@ async fn collect_matching_files(
     let mut builder = DeltaScanNext::builder()
         .with_snapshot(snapshot.clone())
         .with_file_skipping_predicates(skipping_pred.clone())
-        .with_file_column(file_column_name);
+        .with_file_column(file_column_name)
+        .with_table_encryption(encryption.clone());
     if let Some(log_store) = log_store {
         builder = builder.with_log_store(log_store.clone());
     }
@@ -439,6 +441,7 @@ pub(in crate::delta_datafusion) async fn find_files_scan(
         Some(&log_store),
         expression,
         &file_column_name,
+        &crate::table::encryption::TableEncryption::none(),
     )
     .await?
     else {
@@ -624,12 +627,30 @@ pub(crate) async fn scan_files_where_matches(
     log_store: LogStoreRef,
     predicate: Expr,
 ) -> Result<Option<MatchedFilesScan>> {
+    scan_files_where_matches_with_encryption(
+        session,
+        snapshot,
+        log_store,
+        predicate,
+        &crate::table::encryption::TableEncryption::none(),
+    )
+    .await
+}
+
+pub(crate) async fn scan_files_where_matches_with_encryption(
+    session: &dyn Session,
+    snapshot: &Snapshot,
+    log_store: LogStoreRef,
+    predicate: Expr,
+    encryption: &crate::table::encryption::TableEncryption,
+) -> Result<Option<MatchedFilesScan>> {
     let Some(matches) = collect_matching_files(
         session,
         snapshot,
         Some(&log_store),
         predicate,
         FILE_ID_COLUMN_DEFAULT,
+        encryption,
     )
     .await?
     else {
@@ -655,6 +676,7 @@ pub(crate) async fn scan_files_where_matches(
         .with_file_skipping_predicates(file_skipping_predicates)
         .with_file_column(FILE_ID_COLUMN_DEFAULT)
         .with_log_store(log_store)
+        .with_table_encryption(encryption.clone())
         .build()
         .await?
         .with_file_selection(file_selection);

@@ -1,0 +1,954 @@
+#![cfg(all(feature = "datafusion", feature = "encryption"))]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::{fs, vec};
+
+use arrow::{
+    array::{Int32Array, StringArray, TimestampMicrosecondArray},
+    datatypes::{DataType as ArrowDataType, Field, Schema, Schema as ArrowSchema, TimeUnit},
+    record_batch::RecordBatch,
+};
+use async_trait::async_trait;
+use datafusion::{
+    assert_batches_sorted_eq,
+    config::EncryptionFactoryOptions,
+    dataframe::DataFrame,
+    error::DataFusionError,
+    execution::parquet_encryption::EncryptionFactory,
+    logical_expr::{col, lit},
+    prelude::SessionContext,
+};
+use deltalake_core::delta_datafusion::DeltaCdfTableProvider;
+use deltalake_core::kernel::{DataType, MetadataValue, PrimitiveType, StructField, TableFeatures};
+use deltalake_core::operations::collect_sendable_stream;
+use deltalake_core::operations::optimize::OptimizeType;
+use deltalake_core::operations::update_table_metadata::TableMetadataUpdate;
+use deltalake_core::parquet::encryption::decrypt::FileDecryptionProperties;
+use deltalake_core::parquet::encryption::encrypt::FileEncryptionProperties;
+use deltalake_core::protocol::SaveMode;
+use deltalake_core::table::builder::DeltaTableBuilder;
+use deltalake_core::writer::{DeltaWriter, JsonWriter, RecordBatchWriter};
+use deltalake_core::{
+    BlindDeltaTable, DeltaResult, DeltaTable, DeltaTableError, Path, TableProperty, arrow,
+};
+use serde_json::json;
+use tempfile::TempDir;
+use url::Url;
+
+type EncryptionFactoryRef = Arc<dyn EncryptionFactory>;
+
+/// Mock [`EncryptionFactory`] that generates a unique key per file and stores it in memory.
+#[derive(Debug, Default)]
+struct MockKmsClient {
+    encryption_keys: Mutex<HashMap<Path, Vec<u8>>>,
+    plaintext_footer: bool,
+    column_keys: Vec<String>,
+}
+
+impl MockKmsClient {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_plaintext_footer(mut self, plaintext_footer: bool) -> Self {
+        self.plaintext_footer = plaintext_footer;
+        self
+    }
+
+    fn with_column_keys(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.column_keys = columns.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+#[async_trait]
+impl EncryptionFactory for MockKmsClient {
+    async fn get_file_encryption_properties(
+        &self,
+        _config: &EncryptionFactoryOptions,
+        _schema: &Arc<Schema>,
+        file_path: &Path,
+    ) -> datafusion::error::Result<Option<Arc<FileEncryptionProperties>>> {
+        let key = uuid::Uuid::new_v4().as_bytes().to_vec();
+        let filename = Path::from(file_path.filename().unwrap_or(file_path.as_ref()));
+        self.encryption_keys
+            .lock()
+            .unwrap()
+            .insert(filename, key.clone());
+
+        let mut builder = FileEncryptionProperties::builder(key.clone())
+            .with_plaintext_footer(self.plaintext_footer);
+        for column in &self.column_keys {
+            builder = builder.with_column_key(column, key.clone());
+        }
+        Ok(Some(builder.build()?))
+    }
+
+    async fn get_file_decryption_properties(
+        &self,
+        _config: &EncryptionFactoryOptions,
+        file_path: &Path,
+    ) -> datafusion::error::Result<Option<Arc<FileDecryptionProperties>>> {
+        let filename = Path::from(file_path.filename().unwrap_or(file_path.as_ref()));
+        let key = self
+            .encryption_keys
+            .lock()
+            .unwrap()
+            .get(&filename)
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!("No encryption key found for file: {file_path}"))
+            })?;
+
+        let mut builder = FileDecryptionProperties::builder(key.clone());
+        for column in &self.column_keys {
+            builder = builder.with_column_key(column, key.clone());
+        }
+        Ok(Some(builder.build()?))
+    }
+}
+
+fn mock_kms_factory() -> EncryptionFactoryRef {
+    Arc::new(MockKmsClient::new())
+}
+
+fn get_table_columns() -> Vec<StructField> {
+    vec![
+        StructField::new(
+            String::from("int"),
+            DataType::Primitive(PrimitiveType::Integer),
+            false,
+        ),
+        StructField::new(
+            String::from("string"),
+            DataType::Primitive(PrimitiveType::String),
+            true,
+        ),
+        StructField::new(
+            String::from("timestamp"),
+            DataType::Primitive(PrimitiveType::TimestampNtz),
+            true,
+        ),
+    ]
+}
+
+fn get_table_schema() -> Arc<Schema> {
+    Arc::new(ArrowSchema::new(vec![
+        Field::new("int", ArrowDataType::Int32, false),
+        Field::new("string", ArrowDataType::Utf8, true),
+        Field::new(
+            "timestamp",
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+    ]))
+}
+
+fn get_table_batches() -> RecordBatch {
+    let schema = get_table_schema();
+
+    let int_values = Int32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    let str_values = StringArray::from(vec!["A", "B", "C", "B", "A", "C", "A", "B", "B", "A", "A"]);
+    let ts_values = TimestampMicrosecondArray::from(vec![
+        1000000012, 1000000012, 1000000012, 1000000012, 500012305, 500012305, 500012305, 500012305,
+        500012305, 500012305, 500012305,
+    ]);
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(int_values),
+            Arc::new(str_values),
+            Arc::new(ts_values),
+        ],
+    )
+    .unwrap()
+}
+
+fn table_from_uri(uri: &str) -> Result<DeltaTable, DeltaTableError> {
+    let url = Url::parse(&format!("file://{uri}")).unwrap();
+    DeltaTableBuilder::from_url(url)?.build()
+}
+
+fn table_with_crypto(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<DeltaTable, DeltaTableError> {
+    let url = Url::parse(&format!("file://{uri}")).unwrap();
+    DeltaTableBuilder::from_url(url)?
+        .with_encryption_factory(Arc::clone(encryption_factory))
+        .build()
+}
+
+async fn create_table(
+    uri: &str,
+    table_name: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<DeltaTable, DeltaTableError> {
+    fs::remove_dir_all(uri)?;
+    fs::create_dir(uri)?;
+    let table = table_with_crypto(uri, encryption_factory)?;
+
+    let table = table
+        .create()
+        .with_columns(get_table_columns())
+        .with_table_name(table_name)
+        .with_comment("A table to show how delta-rs works")
+        .await?;
+
+    assert_eq!(table.version(), Some(0));
+
+    let batch = get_table_batches();
+    let table = table.write(vec![batch.clone()]).await?;
+    assert_eq!(table.version(), Some(1));
+
+    // Append records to the table
+    let table = table.write(vec![batch]).await?;
+    assert_eq!(table.version(), Some(2));
+
+    Ok(table)
+}
+
+async fn read_table(
+    uri: &str,
+    encryption_factory: Option<&EncryptionFactoryRef>,
+) -> Result<Vec<RecordBatch>, DeltaTableError> {
+    let mut table = match encryption_factory {
+        Some(factory) => table_with_crypto(uri, factory)?,
+        None => table_from_uri(uri)?,
+    };
+    table.load().await?;
+    let (_table, stream) = table.scan_table().await?;
+    Ok(collect_sendable_stream(stream).await?)
+}
+
+async fn update_table(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<(), DeltaTableError> {
+    let mut table = table_with_crypto(uri, encryption_factory)?;
+    table.load().await?;
+    let version = table.version().unwrap();
+
+    let (table, _metrics) = table
+        .update()
+        .with_predicate(col("int").eq(lit(1)))
+        .with_update("int", "100")
+        .await?;
+
+    assert_eq!(table.version(), Some(version + 1));
+    Ok(())
+}
+
+async fn delete_from_table(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<(), DeltaTableError> {
+    let mut table = table_with_crypto(uri, encryption_factory)?;
+    table.load().await?;
+    let version = table.version().unwrap();
+
+    let (table, _metrics) = table.delete().with_predicate(col("int").eq(lit(2))).await?;
+
+    assert_eq!(table.version(), Some(version + 1));
+    Ok(())
+}
+
+fn merge_source() -> DataFrame {
+    let ctx = SessionContext::new();
+    let schema = get_table_schema();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20, 30])),
+            Arc::new(StringArray::from(vec!["B", "C", "X"])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                1000000012, 1000000012, 1000000012,
+            ])),
+        ],
+    )
+    .unwrap();
+    ctx.read_batch(batch).unwrap()
+}
+
+async fn merge_table(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<(), DeltaTableError> {
+    let mut table = table_with_crypto(uri, encryption_factory)?;
+    table.load().await?;
+
+    let source = merge_source();
+
+    let (_table, _metrics) = table
+        .merge(source, col("target.int").eq(col("source.int")))
+        .with_source_alias("source")
+        .with_target_alias("target")
+        .when_not_matched_by_source_delete(|delete| delete)?
+        .await?;
+    Ok(())
+}
+
+async fn optimize_table(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+    optimize_type: OptimizeType,
+) -> Result<(), DeltaTableError> {
+    let mut table = table_with_crypto(uri, encryption_factory)?;
+    table.load().await?;
+    let (_table, _metrics) = table.optimize().with_type(optimize_type).await?;
+    Ok(())
+}
+
+async fn optimize_table_z_order(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<(), DeltaTableError> {
+    optimize_table(
+        uri,
+        encryption_factory,
+        OptimizeType::ZOrder(vec!["timestamp".to_string(), "int".to_string()]),
+    )
+    .await
+}
+
+async fn optimize_table_compact(
+    uri: &str,
+    encryption_factory: &EncryptionFactoryRef,
+) -> Result<(), DeltaTableError> {
+    optimize_table(uri, encryption_factory, OptimizeType::Compact).await
+}
+
+fn full_table_data() -> Vec<&'static str> {
+    vec![
+        "+-----+--------+----------------------------+",
+        "| int | string | timestamp                  |",
+        "+-----+--------+----------------------------+",
+        "| 1   | A      | 1970-01-01T00:16:40.000012 |",
+        "| 2   | B      | 1970-01-01T00:16:40.000012 |",
+        "| 3   | C      | 1970-01-01T00:16:40.000012 |",
+        "| 4   | B      | 1970-01-01T00:16:40.000012 |",
+        "| 5   | A      | 1970-01-01T00:08:20.012305 |",
+        "| 6   | C      | 1970-01-01T00:08:20.012305 |",
+        "| 7   | A      | 1970-01-01T00:08:20.012305 |",
+        "| 8   | B      | 1970-01-01T00:08:20.012305 |",
+        "| 9   | B      | 1970-01-01T00:08:20.012305 |",
+        "| 10  | A      | 1970-01-01T00:08:20.012305 |",
+        "| 11  | A      | 1970-01-01T00:08:20.012305 |",
+        "| 1   | A      | 1970-01-01T00:16:40.000012 |",
+        "| 2   | B      | 1970-01-01T00:16:40.000012 |",
+        "| 3   | C      | 1970-01-01T00:16:40.000012 |",
+        "| 4   | B      | 1970-01-01T00:16:40.000012 |",
+        "| 5   | A      | 1970-01-01T00:08:20.012305 |",
+        "| 6   | C      | 1970-01-01T00:08:20.012305 |",
+        "| 7   | A      | 1970-01-01T00:08:20.012305 |",
+        "| 8   | B      | 1970-01-01T00:08:20.012305 |",
+        "| 9   | B      | 1970-01-01T00:08:20.012305 |",
+        "| 10  | A      | 1970-01-01T00:08:20.012305 |",
+        "| 11  | A      | 1970-01-01T00:08:20.012305 |",
+        "+-----+--------+----------------------------+",
+    ]
+}
+
+type ModifyFn =
+    for<'a> fn(
+        uri: &'a str,
+        encryption_factory: &'a EncryptionFactoryRef,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DeltaTableError>> + Send + 'a>>;
+
+// Create the table, modify it, and read it back. Verify that the final data is as expected.
+async fn run_modify_test(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+    modifier: ModifyFn,
+    expected: Vec<String>,
+) -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    create_table(uri, "test", &write_factory).await?;
+    modifier(uri, &write_factory).await?;
+    let data = read_table(uri, read_factory).await?;
+    let expected_refs: Vec<&str> = expected.iter().map(AsRef::as_ref).collect();
+    assert_batches_sorted_eq!(&expected_refs, &data);
+    Ok(())
+}
+
+async fn run_create_and_read(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+) -> DeltaResult<()> {
+    let expected: Vec<String> = full_table_data().iter().map(|s| s.to_string()).collect();
+    run_modify_test(
+        write_factory,
+        read_factory,
+        |_uri, _factory| Box::pin(async { Ok(()) }),
+        expected,
+    )
+    .await
+}
+
+async fn run_optimize_compact(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+) -> DeltaResult<()> {
+    let expected: Vec<String> = full_table_data().iter().map(|s| s.to_string()).collect();
+    run_modify_test(
+        write_factory,
+        read_factory,
+        |uri, factory| Box::pin(optimize_table_compact(uri, factory)),
+        expected,
+    )
+    .await
+}
+
+async fn run_optimize_z_order(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+) -> DeltaResult<()> {
+    let expected: Vec<String> = full_table_data().iter().map(|s| s.to_string()).collect();
+    run_modify_test(
+        write_factory,
+        read_factory,
+        |uri, factory| Box::pin(optimize_table_z_order(uri, factory)),
+        expected,
+    )
+    .await
+}
+
+async fn run_update(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+) -> DeltaResult<()> {
+    let expected: Vec<String> = full_table_data()
+        .iter()
+        .map(|s| s.replace("| 1   |", "| 100 |"))
+        .collect();
+    run_modify_test(
+        write_factory,
+        read_factory,
+        |uri, factory| Box::pin(update_table(uri, factory)),
+        expected,
+    )
+    .await
+}
+
+async fn run_delete(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+) -> DeltaResult<()> {
+    let expected: Vec<String> = full_table_data()
+        .iter()
+        .filter(|s| !s.contains("| 2   |"))
+        .map(|s| s.to_string())
+        .collect();
+    run_modify_test(
+        write_factory,
+        read_factory,
+        |uri, factory| Box::pin(delete_from_table(uri, factory)),
+        expected,
+    )
+    .await
+}
+
+async fn run_merge(
+    write_factory: EncryptionFactoryRef,
+    read_factory: Option<&EncryptionFactoryRef>,
+) -> DeltaResult<()> {
+    let expected: Vec<String> = vec![
+        "+-----+--------+----------------------------+",
+        "| int | string | timestamp                  |",
+        "+-----+--------+----------------------------+",
+        "| 10  | A      | 1970-01-01T00:08:20.012305 |",
+        "| 10  | A      | 1970-01-01T00:08:20.012305 |",
+        "+-----+--------+----------------------------+",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    run_modify_test(
+        write_factory,
+        read_factory,
+        |uri, factory| Box::pin(merge_table(uri, factory)),
+        expected,
+    )
+    .await
+}
+
+macro_rules! kms_encryption_tests {
+    ($ok_name:ident, $no_decryptor_name:ident, $runner:ident) => {
+        #[tokio::test]
+        async fn $ok_name() {
+            let factory = mock_kms_factory();
+            $runner(Arc::clone(&factory), Some(&factory))
+                .await
+                .expect("KMS-crypto test failed");
+        }
+
+        #[tokio::test]
+        async fn $no_decryptor_name() {
+            let factory = mock_kms_factory();
+            let result = $runner(factory, None).await;
+            assert!(result.is_err(), "expected read without decryptor to fail");
+        }
+    };
+}
+
+kms_encryption_tests!(
+    test_create_and_read_kms,
+    test_create_and_read_kms_no_decryptor,
+    run_create_and_read
+);
+kms_encryption_tests!(
+    test_optimize_compact_kms,
+    test_optimize_compact_kms_no_decryptor,
+    run_optimize_compact
+);
+kms_encryption_tests!(
+    test_optimize_z_order_kms,
+    test_optimize_z_order_kms_no_decryptor,
+    run_optimize_z_order
+);
+kms_encryption_tests!(test_update_kms, test_update_kms_no_decryptor, run_update);
+kms_encryption_tests!(test_delete_kms, test_delete_kms_no_decryptor, run_delete);
+kms_encryption_tests!(test_merge_kms, test_merge_kms_no_decryptor, run_merge);
+
+#[tokio::test]
+async fn test_create_and_read_wrong_kms() {
+    let write_factory = mock_kms_factory();
+    let wrong_read_factory = mock_kms_factory();
+    let result = run_create_and_read(write_factory, Some(&wrong_read_factory)).await;
+    assert!(result.is_err(), "expected read with wrong KMS to fail");
+}
+
+#[tokio::test]
+async fn test_column_keys_and_plaintext_footer() -> DeltaResult<()> {
+    let factory: EncryptionFactoryRef = Arc::new(
+        MockKmsClient::new()
+            .with_plaintext_footer(true)
+            .with_column_keys(["int", "string"]),
+    );
+
+    run_create_and_read(Arc::clone(&factory), Some(&factory)).await?;
+
+    let wrong = mock_kms_factory();
+    assert!(
+        run_create_and_read(factory, Some(&wrong)).await.is_err(),
+        "expected wrong KMS to fail reading encrypted columns"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_replace_where_overwrite_with_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = create_table(uri, "replace_where", &factory).await?;
+    let replacement = RecordBatch::try_new(
+        get_table_schema(),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["REPLACED"])),
+            Arc::new(TimestampMicrosecondArray::from(vec![1000000012])),
+        ],
+    )?;
+
+    let table = table
+        .write(vec![replacement])
+        .with_save_mode(SaveMode::Overwrite)
+        .with_replace_where(col("int").eq(lit(1)))
+        .await?;
+
+    let (_table, stream) = table.scan_table().await?;
+    let batches = collect_sendable_stream(stream).await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    // 22 initial rows minus two rows with int=1 plus one replacement row.
+    assert_eq!(total_rows, 21);
+
+    assert!(
+        read_table(uri, None).await.is_err(),
+        "rewritten files from replaceWhere must still be encrypted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_datafusion_table_provider_scan_and_insert_into() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "id".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                false,
+            ),
+            StructField::new(
+                "val".to_string(),
+                DataType::Primitive(PrimitiveType::String),
+                true,
+            ),
+        ])
+        .await?;
+
+    let ctx = SessionContext::new();
+    ctx.register_table("enc_tbl", table.table_provider().await?)?;
+    ctx.sql("INSERT INTO enc_tbl VALUES (1, 'a'), (2, 'b')")
+        .await?
+        .collect()
+        .await?;
+
+    // Re-open with the same KMS factory and query via SQL.
+    let mut reopened = table_with_crypto(uri, &factory)?;
+    reopened.load().await?;
+    let ctx2 = SessionContext::new();
+    ctx2.register_table("enc_tbl", reopened.table_provider().await?)?;
+    let batches = ctx2
+        .sql("SELECT id, val FROM enc_tbl ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    let expected = [
+        "+----+-----+",
+        "| id | val |",
+        "+----+-----+",
+        "| 1  | a   |",
+        "| 2  | b   |",
+        "+----+-----+",
+    ];
+    assert_batches_sorted_eq!(&expected, &batches);
+
+    // Reading without the factory must fail because INSERT INTO encrypted the file.
+    assert!(read_table(uri, None).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_record_batch_and_json_writers_with_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let mut table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "id".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                false,
+            ),
+            StructField::new(
+                "name".to_string(),
+                DataType::Primitive(PrimitiveType::String),
+                true,
+            ),
+        ])
+        .await?;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowDataType::Int32, false),
+        Field::new("name", ArrowDataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["alice", "bob"])),
+        ],
+    )?;
+
+    let mut rb_writer = RecordBatchWriter::for_table(&table)?;
+    rb_writer.write(batch).await?;
+    rb_writer.flush_and_commit(&mut table).await?;
+
+    let mut json_writer = JsonWriter::for_table(&table)?;
+    json_writer
+        .write(vec![json!({"id": 3, "name": "carol"})])
+        .await?;
+    json_writer.flush_and_commit(&mut table).await?;
+
+    let batches = read_table(uri, Some(&factory)).await?;
+    let expected = [
+        "+----+-------+",
+        "| id | name  |",
+        "+----+-------+",
+        "| 1  | alice |",
+        "| 2  | bob   |",
+        "| 3  | carol |",
+        "+----+-------+",
+    ];
+    assert_batches_sorted_eq!(&expected, &batches);
+
+    assert!(read_table(uri, None).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cdf_scan_with_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(get_table_columns())
+        .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+        .await?;
+
+    let table = table.write(vec![get_table_batches()]).await?;
+    let (table, _) = table
+        .update()
+        .with_predicate(col("int").eq(lit(1)))
+        .with_update("int", "100")
+        .await?;
+
+    let cdf_builder = table.scan_cdf().with_starting_version(0);
+    let provider = DeltaCdfTableProvider::try_new(cdf_builder)?;
+    let ctx = SessionContext::new();
+    let batches = ctx.read_table(Arc::new(provider))?.collect().await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    // 11 initial inserts + 1 update_preimage + 1 update_postimage.
+    assert_eq!(total_rows, 13);
+
+    // Without encryption factory, CDF scan must fail to read the encrypted files.
+    let mut unencrypted_table = table_from_uri(uri)?;
+    unencrypted_table.load().await?;
+    let provider =
+        DeltaCdfTableProvider::try_new(unencrypted_table.scan_cdf().with_starting_version(0))?;
+    let ctx2 = SessionContext::new();
+    assert!(
+        ctx2.read_table(Arc::new(provider))?
+            .collect()
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_add_and_drop_constraints_with_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = create_table(uri, "constraints", &factory).await?;
+
+    // Valid constraint must decrypt existing rows to validate and preserve encryption_factory.
+    let table = table
+        .add_constraint()
+        .with_constraint("positive_int", "int > 0")
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    // Violated constraint on encrypted data must fail validation.
+    let err = table
+        .clone()
+        .add_constraint()
+        .with_constraint("too_large", "int > 5")
+        .await
+        .expect_err("expected constraint validation to reject existing rows");
+    assert!(
+        err.to_string().contains("too_large") || err.to_string().contains("invariant"),
+        "expected constraint violation error, got: {err}"
+    );
+
+    // Dropping an existing constraint and ignoring a missing constraint both preserve encryption.
+    let table = table
+        .drop_constraints()
+        .with_constraint("positive_int")
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table
+        .drop_constraints()
+        .with_constraint("does_not_exist")
+        .with_raise_if_not_exists(false)
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    // Chained overwrite on the returned table must still write encrypted files.
+    let _table = table
+        .write(vec![get_table_batches()])
+        .with_save_mode(SaveMode::Overwrite)
+        .await?;
+    assert!(read_table(uri, Some(&factory)).await.is_ok());
+    assert!(read_table(uri, None).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_metadata_operations_preserve_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "int".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                false,
+            ),
+            StructField::new(
+                "string".to_string(),
+                DataType::Primitive(PrimitiveType::String),
+                true,
+            ),
+            StructField::new(
+                "timestamp".to_string(),
+                DataType::Primitive(PrimitiveType::TimestampNtz),
+                true,
+            ),
+        ])
+        .await?;
+    let table = table.write(vec![get_table_batches()]).await?;
+    let version_after_write = table.version().unwrap();
+
+    let table = table
+        .set_tbl_properties()
+        .with_properties(HashMap::from([(
+            "delta.appendOnly".to_string(),
+            "false".to_string(),
+        )]))
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table
+        .add_feature()
+        .with_feature(TableFeatures::ChangeDataFeed)
+        .with_allow_protocol_versions_increase(true)
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table
+        .add_columns()
+        .with_fields(vec![StructField::new(
+            "extra".to_string(),
+            DataType::Primitive(PrimitiveType::String),
+            true,
+        )])
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table
+        .update_field_metadata()
+        .with_field_name("string")
+        .with_metadata(HashMap::from([(
+            "comment".to_string(),
+            MetadataValue::String("encrypted string".to_string()),
+        )]))
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table.drop_column_not_null().with_column("int").await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table
+        .update_table_metadata()
+        .with_update(TableMetadataUpdate {
+            name: Some("encrypted_meta".to_string()),
+            description: Some("metadata preservation test".to_string()),
+        })
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    let table = table.generate().await?;
+    assert!(table.encryption_factory().is_some());
+
+    let (table, _) = table.filesystem_check().with_dry_run(true).await?;
+    assert!(table.encryption_factory().is_some());
+
+    let (table, _) = table.filesystem_check().with_dry_run(false).await?;
+    assert!(table.encryption_factory().is_some());
+
+    let (table, _) = table.vacuum().with_dry_run(true).await?;
+    assert!(table.encryption_factory().is_some());
+
+    let (table, _) = table.vacuum().with_dry_run(false).await?;
+    assert!(table.encryption_factory().is_some());
+
+    let (table, _) = table
+        .restore()
+        .with_version_to_restore(version_after_write)
+        .await?;
+    assert!(table.encryption_factory().is_some());
+
+    // Chained overwrite after all metadata operations must still write encrypted files.
+    let _table = table
+        .write(vec![get_table_batches()])
+        .with_save_mode(SaveMode::Overwrite)
+        .await?;
+    let batches = read_table(uri, Some(&factory)).await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 11);
+    assert!(
+        read_table(uri, None).await.is_err(),
+        "files written after chained metadata operations must remain encrypted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_blind_delta_table_with_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let _table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "id".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                false,
+            ),
+            StructField::new(
+                "val".to_string(),
+                DataType::Primitive(PrimitiveType::String),
+                true,
+            ),
+        ])
+        .await?;
+
+    let mut blind = BlindDeltaTable::try_new(uri)
+        .await?
+        .with_encryption_factory(Arc::clone(&factory));
+    assert!(blind.encryption_factory().is_some());
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowDataType::Int32, false),
+        Field::new("val", ArrowDataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec!["x", "y"])),
+        ],
+    )?;
+
+    let mut writer = RecordBatchWriter::for_blind_appends(&blind)?;
+    writer.write(batch).await?;
+    let adds = writer.flush().await?;
+    blind.commit(adds).await?;
+
+    let batches = read_table(uri, Some(&factory)).await?;
+    let expected = [
+        "+----+-----+",
+        "| id | val |",
+        "+----+-----+",
+        "| 10 | x   |",
+        "| 20 | y   |",
+        "+----+-----+",
+    ];
+    assert_batches_sorted_eq!(&expected, &batches);
+    assert!(read_table(uri, None).await.is_err());
+    Ok(())
+}

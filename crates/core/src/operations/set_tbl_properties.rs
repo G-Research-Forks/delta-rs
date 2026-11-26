@@ -16,6 +16,7 @@ use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
 use crate::protocol::DeltaOperation;
 use crate::table::config::TableProperty;
+use crate::table::encryption::TableEncryption;
 
 /// Remove constraints from the table
 pub struct SetTablePropertiesBuilder {
@@ -29,6 +30,8 @@ pub struct SetTablePropertiesBuilder {
     log_store: LogStoreRef,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 impl SetTablePropertiesBuilder {
@@ -40,7 +43,13 @@ impl SetTablePropertiesBuilder {
             snapshot,
             log_store,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Specify the properties to be removed
@@ -121,6 +130,7 @@ impl std::future::IntoFuture for SetTablePropertiesBuilder {
                 this.commit_properties,
                 actions,
                 operation,
+                this.encryption,
             )
             .await
         })

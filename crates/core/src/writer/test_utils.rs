@@ -367,8 +367,11 @@ pub mod datafusion {
 
     /// Read all rows of `table` into record batches via a DataFusion `SELECT *`.
     pub async fn get_data(table: &DeltaTable) -> Vec<RecordBatch> {
-        let table =
-            DeltaTable::new_with_state(table.log_store.clone(), table.snapshot().unwrap().clone());
+        let table = DeltaTable::new_with_state(
+            table.log_store.clone(),
+            table.snapshot().unwrap().clone(),
+            table.encryption.clone(),
+        );
         let ctx = SessionContext::new();
         table.update_datafusion_session(&ctx.state()).unwrap();
         ctx.register_table("test", table.table_provider().await.unwrap())
@@ -386,6 +389,7 @@ pub mod datafusion {
         let table = DeltaTable::new_with_state(
             table.log_store.clone(),
             table.state.as_ref().unwrap().clone(),
+            table.encryption.clone(),
         );
         let ctx = SessionContext::new();
         table.update_datafusion_session(&ctx.state()).unwrap();

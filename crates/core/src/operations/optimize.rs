@@ -299,6 +299,7 @@ pub struct OptimizeBuilder<'a> {
     session: Option<Arc<dyn Session>>,
     session_fallback_policy: SessionFallbackPolicy,
     min_commit_interval: Option<Duration>,
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 impl<'a> OptimizeBuilder<'a> {
@@ -318,7 +319,27 @@ impl<'a> OptimizeBuilder<'a> {
             min_commit_interval: None,
             session: None,
             session_fallback_policy: SessionFallbackPolicy::default(),
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt source files and encrypt compacted/z-ordered output files.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Choose the type of optimization to perform. Defaults to [OptimizeType::Compact].
@@ -434,7 +455,8 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
             }
             PROTOCOL.can_write_to(&snapshot)?;
 
-            let writer_properties = this.writer_properties;
+            let encryption = this.encryption;
+            let writer_properties = encryption.apply_to_writer_properties(this.writer_properties);
             let (session, _) = resolve_session_state(
                 this.session.as_deref(),
                 this.session_fallback_policy,
@@ -457,7 +479,8 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
                 writer_properties,
                 session,
             )
-            .await?;
+            .await?
+            .with_table_encryption(encryption.clone());
 
             // Every rewrite task and every commit of this optimize run shares one write scope.
             let parent = this.log_store.clone();
@@ -477,7 +500,8 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
             })
             .await?;
 
-            let mut table = DeltaTable::new_with_state(parent, DeltaTableState::new(snapshot));
+            let mut table =
+                DeltaTable::new_with_state(parent, DeltaTableState::new(snapshot), encryption);
             table.update_state().await?;
             Ok((table, metrics))
         })
@@ -573,6 +597,8 @@ pub struct MergePlan {
     read_session: Arc<SessionState>,
     /// Scan config for the rewrite scans, derived from `read_session`.
     scan_config: DeltaScanConfig,
+    /// Optional client-supplied Parquet encryption configuration for reading source files.
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -625,14 +651,21 @@ struct SelectedFileScanFactory {
     snapshot: EagerSnapshot,
     log_store: LogStoreRef,
     scan_config: DeltaScanConfig,
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 impl SelectedFileScanFactory {
-    fn new(snapshot: &EagerSnapshot, log_store: LogStoreRef, scan_config: DeltaScanConfig) -> Self {
+    fn new(
+        snapshot: &EagerSnapshot,
+        log_store: LogStoreRef,
+        scan_config: DeltaScanConfig,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
         Self {
             snapshot: snapshot.clone(),
             log_store,
             scan_config,
+            encryption,
         }
     }
 
@@ -641,12 +674,20 @@ impl SelectedFileScanFactory {
         adds: impl IntoIterator<Item = Add>,
     ) -> Result<DeltaScanNext, DeltaTableError> {
         let provider = DeltaScanNext::new(self.snapshot.clone(), self.scan_config.clone())?
-            .with_log_store(self.log_store.clone());
+            .with_log_store(self.log_store.clone())
+            .with_table_encryption(self.encryption.clone());
         Ok(provider.with_adds(adds))
     }
 }
 
 impl MergePlan {
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
+    }
     /// Rewrites files in a single partition.
     ///
     /// Returns a vector of add and remove actions, as well as the partial metrics
@@ -843,6 +884,7 @@ impl MergePlan {
                     snapshot,
                     log_store.clone(),
                     self.scan_config.clone(),
+                    self.encryption.clone(),
                 );
                 let task_parameters = self.task_parameters.clone();
 
@@ -895,6 +937,7 @@ impl MergePlan {
                     snapshot,
                     log_store.clone(),
                     self.scan_config.clone(),
+                    self.encryption.clone(),
                 );
 
                 // For each rewrite evaluate the predicate and then modify each expression
@@ -922,8 +965,11 @@ impl MergePlan {
             }
         };
 
-        let mut table =
-            DeltaTable::new_with_state(log_store.clone(), DeltaTableState::new(snapshot.clone()));
+        let mut table = DeltaTable::new_with_state(
+            log_store.clone(),
+            DeltaTableState::new(snapshot.clone()),
+            self.encryption.clone(),
+        );
 
         // Actions buffered so far. These will be flushed either at the end
         // or when we reach the commit interval.
@@ -1079,6 +1125,7 @@ pub async fn create_merge_plan(
         read_table_version: snapshot.version(),
         read_session: Arc::new(session),
         scan_config,
+        encryption: crate::table::encryption::TableEncryption::none(),
     })
 }
 

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, Utc};
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+use datafusion::execution::parquet_encryption::EncryptionFactory;
 use object_store::DynObjectStore;
 use tracing::debug;
 use url::Url;
@@ -41,6 +43,7 @@ pub struct DeltaTableBuilder {
     storage_options: Option<HashMap<String, String>>,
     allow_http: Option<bool>,
     io_runtime: Option<IORuntime>,
+    encryption: super::encryption::TableEncryption,
 }
 
 impl DeltaTableBuilder {
@@ -70,6 +73,7 @@ impl DeltaTableBuilder {
             storage_options: None,
             allow_http: None,
             io_runtime: None,
+            encryption: super::encryption::TableEncryption::none(),
         })
     }
 
@@ -157,6 +161,16 @@ impl DeltaTableBuilder {
         self
     }
 
+    /// Set a Parquet [`EncryptionFactory`] to use when reading and writing data files in this table.
+    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn EncryptionFactory>,
+    ) -> Self {
+        self.encryption = super::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
     /// Storage options for configuring backend object store
     pub fn storage_options(&self) -> HashMap<String, String> {
         let mut storage_options = self.storage_options.clone().unwrap_or_default();
@@ -196,7 +210,7 @@ impl DeltaTableBuilder {
     /// This will not load the log, i.e. the table is not initialized. To get an initialized
     /// table use the `load` function
     pub fn build(self) -> DeltaResult<DeltaTable> {
-        Ok(DeltaTable::new(self.build_storage()?))
+        Ok(DeltaTable::new(self.build_storage()?).with_table_encryption(self.encryption))
     }
 
     /// Build the [`DeltaTable`] and load its state

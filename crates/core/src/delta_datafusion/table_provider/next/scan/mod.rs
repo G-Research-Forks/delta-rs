@@ -98,6 +98,7 @@ use crate::{
         table_provider::next::DeletionVectorSelection,
     },
     kernel::{LogicalFileView, StructDataExt as _},
+    table::encryption::TableEncryption,
 };
 
 mod exec;
@@ -138,6 +139,7 @@ pub(super) async fn execution_plan(
     limit: Option<usize>,
     file_selection: Option<&ResolvedFileSelection>,
     runtime_filter: Option<&RuntimeFileFilter>,
+    encryption: &TableEncryption,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(selection) = file_selection
         && selection.active_file_ids.is_empty()
@@ -226,6 +228,7 @@ pub(super) async fn execution_plan(
         file_pruner,
         file_sort_order,
         config.assume_no_overlap_on_sort,
+        encryption,
     )
     .await
 }
@@ -1174,6 +1177,7 @@ fn validate_dv_parquet_metadata(
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_data_scan_plan(
     session: &dyn Session,
     scan_plan: KernelScanPlan,
@@ -1184,6 +1188,7 @@ async fn get_data_scan_plan(
     file_sort_order: Option<LexOrdering>,
     // Whether the table asserts its files never overlap on `file_sort_order`.
     config_assumes_no_overlap: bool,
+    encryption: &TableEncryption,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let ReplayedScanFiles {
         files,
@@ -1331,11 +1336,14 @@ async fn get_data_scan_plan(
                 );
                 async move {
                     let store = session.runtime_env().object_store(&store_url)?;
-                    let metadata = DFParquetMetadata::new(store.as_ref(), &object_meta)
+                    let reader = DFParquetMetadata::new(store.as_ref(), &object_meta)
                         .with_file_metadata_cache(Some(cache))
-                        .with_page_index_policy(Some(PageIndexPolicy::Skip))
-                        .fetch_metadata()
-                        .await?;
+                        .with_page_index_policy(Some(PageIndexPolicy::Skip));
+                    let reader = encryption
+                        .metadata_reader(reader, &object_meta.location)
+                        .await
+                        .map_err(DataFusionError::from)?;
+                    let metadata = reader.fetch_metadata().await?;
                     let count = validate_dv_parquet_metadata(
                         &metadata,
                         log_count,
@@ -1399,7 +1407,7 @@ async fn get_data_scan_plan(
     } else {
         OverlapPolicy::Prove
     };
-    let (pq_plan, assumed_ordering) = get_read_plan(
+    let (pq_plan, assumed_ordering) = get_read_plan_with_encryption(
         session,
         files_by_store,
         &scan_plan.parquet_read_schema,
@@ -1410,6 +1418,7 @@ async fn get_data_scan_plan(
         file_pruner.as_ref().map(|pruner| pruner.predicate()),
         file_sort_order.as_ref(),
         overlap,
+        encryption,
     )
     .await?;
     let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
@@ -1670,8 +1679,38 @@ fn partitioned_files_to_file_groups_with_limit(
     file_groups
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn get_read_plan(
+    state: &dyn Session,
+    files_by_store: impl IntoIterator<Item = FilesByStore>,
+    parquet_read_schema: &SchemaRef,
+    parquet_predicate_schema: &SchemaRef,
+    limit: Option<usize>,
+    file_id_field: &FieldRef,
+    predicate: Option<&Expr>,
+    file_predicate: Option<Arc<dyn PhysicalExpr>>,
+    file_sort_order: Option<&LexOrdering>,
+    overlap: OverlapPolicy,
+) -> Result<(Arc<dyn ExecutionPlan>, Option<LexOrdering>)> {
+    get_read_plan_with_encryption(
+        state,
+        files_by_store,
+        parquet_read_schema,
+        parquet_predicate_schema,
+        limit,
+        file_id_field,
+        predicate,
+        file_predicate,
+        file_sort_order,
+        overlap,
+        &TableEncryption::none(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_read_plan_with_encryption(
     state: &dyn Session,
     files_by_store: impl IntoIterator<Item = FilesByStore>,
     // Schema of physical file columns to read from Parquet (no Delta partitions, no file-id).
@@ -1696,6 +1735,7 @@ async fn get_read_plan(
     // without proving it from their statistics. Narrowed to
     // [`OverlapPolicy::Prove`] below when the files span several stores.
     overlap: OverlapPolicy,
+    encryption: &TableEncryption,
     // Returns the read plan, plus the ordering (over `parquet_read_schema`) its
     // partitions follow only by virtue of that assumption, if any.
 ) -> Result<(Arc<dyn ExecutionPlan>, Option<LexOrdering>)> {
@@ -1757,9 +1797,11 @@ async fn get_read_plan(
             builder.build()
         };
         let full_table_schema = table_schema.table_schema().clone();
-        let mut file_source = ParquetSource::new(table_schema)
-            .with_table_parquet_options(pq_options.clone())
-            .with_parquet_file_reader_factory(reader_factory);
+        let mut file_source = encryption.apply_to_parquet_source(
+            ParquetSource::new(table_schema)
+                .with_table_parquet_options(pq_options.clone())
+                .with_parquet_file_reader_factory(reader_factory),
+        );
         if let Some(hint) = metadata_size_hint {
             file_source = file_source.with_metadata_size_hint(hint);
         }
@@ -2156,6 +2198,7 @@ mod tests {
             None,
             Some(&selection),
             None,
+            &TableEncryption::none(),
         )
         .await?;
 

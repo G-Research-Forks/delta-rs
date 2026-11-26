@@ -188,6 +188,8 @@ pub struct MergeBuilder {
     /// safe_cast determines how data types that do not match the underlying table are handled
     /// By default an error is returned
     safe_cast: bool,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 impl MergeBuilder {
@@ -217,7 +219,27 @@ impl MergeBuilder {
             safe_cast: false,
             streaming: false,
             streaming_filter_buffer: DEFAULT_STREAMING_FILTER_BUFFER,
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt target files and encrypt rewritten files.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Update a target record when it matches with a source record
@@ -903,6 +925,7 @@ async fn execute(
     match_operations: Vec<MergeOperationConfig>,
     not_match_target_operations: Vec<MergeOperationConfig>,
     not_match_source_operations: Vec<MergeOperationConfig>,
+    encryption: &crate::table::encryption::TableEncryption,
 ) -> DeltaResult<(EagerSnapshot, MergeMetrics)> {
     info!(
         operation = "merge",
@@ -988,6 +1011,7 @@ async fn execute(
             .with_log_store(log_store.clone())
             .with_session(state.clone().into())
             .with_file_column(file_column.as_str())
+            .with_table_encryption(encryption.clone())
             .await?,
     );
     let target =
@@ -1100,7 +1124,8 @@ async fn execute(
             .with_eager_snapshot(snapshot.clone())
             .with_log_store(log_store.clone())
             .with_session(state.clone().into())
-            .with_file_column(file_column.as_str());
+            .with_file_column(file_column.as_str())
+            .with_table_encryption(encryption.clone());
 
         if needs_duplicate_match_validation {
             builder = builder.with_row_index_column(TARGET_ROW_ORDINAL_IN_FILE_COLUMN);
@@ -2016,6 +2041,10 @@ impl std::future::IntoFuture for MergeBuilder {
                 ));
             }
 
+            let encryption = this.encryption;
+            let op_encryption = encryption.clone();
+            let writer_properties = encryption.apply_to_writer_properties(this.writer_properties);
+
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
                 let (state, _) = resolve_session_state(
@@ -2039,7 +2068,7 @@ impl std::future::IntoFuture for MergeBuilder {
                     log_store,
                     snapshot,
                     state,
-                    this.writer_properties,
+                    writer_properties,
                     this.commit_properties,
                     this.safe_cast,
                     this.streaming,
@@ -2050,13 +2079,14 @@ impl std::future::IntoFuture for MergeBuilder {
                     this.match_operations,
                     this.not_match_operations,
                     this.not_match_source_operations,
+                    &op_encryption,
                 )
                 .await
             })
             .await?;
 
             Ok((
-                DeltaTable::new_with_state(parent, DeltaTableState { snapshot }),
+                DeltaTable::new_with_state(parent, DeltaTableState { snapshot }, encryption),
                 metrics,
             ))
         })
@@ -3246,8 +3276,11 @@ mod tests {
             "Expected at least one rewritten source file to be removed",
         );
 
-        let table_for_query =
-            DeltaTable::new_with_state(table.log_store.clone(), table.snapshot().unwrap().clone());
+        let table_for_query = DeltaTable::new_with_state(
+            table.log_store.clone(),
+            table.snapshot().unwrap().clone(),
+            table.encryption.clone(),
+        );
         let ctx = SessionContext::new();
         table_for_query
             .update_datafusion_session(&ctx.state())

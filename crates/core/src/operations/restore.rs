@@ -40,6 +40,7 @@ use crate::kernel::{
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
 use crate::protocol::DeltaOperation;
+use crate::table::encryption::TableEncryption;
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError, ObjectStoreError};
 
@@ -91,6 +92,8 @@ pub struct RestoreBuilder {
     protocol_downgrade_allowed: bool,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 impl RestoreBuilder {
@@ -104,7 +107,13 @@ impl RestoreBuilder {
             ignore_missing_files: false,
             protocol_downgrade_allowed: false,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Set the version to restore
@@ -358,6 +367,7 @@ impl std::future::IntoFuture for RestoreBuilder {
         Box::pin(async move {
             let snapshot = resolve_snapshot(&this.log_store, this.snapshot.clone(), None).await?;
 
+            let encryption = this.encryption;
             let parent = this.log_store.clone();
             let (metrics, new_state) = with_operation(&parent, |log_store| async move {
                 execute(
@@ -373,7 +383,10 @@ impl std::future::IntoFuture for RestoreBuilder {
             })
             .await?;
 
-            Ok((DeltaTable::new_with_state(parent, new_state), metrics))
+            Ok((
+                DeltaTable::new_with_state(parent, new_state, encryption),
+                metrics,
+            ))
         })
     }
 }

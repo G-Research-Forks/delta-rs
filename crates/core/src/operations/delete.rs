@@ -72,7 +72,7 @@ use crate::delta_datafusion::logical::{
 };
 use crate::delta_datafusion::physical::{MetricObserverExec, find_metric_node, get_metric};
 use crate::delta_datafusion::{
-    Expression, create_session, resolve_session_state, scan_files_where_matches,
+    Expression, create_session, resolve_session_state, scan_files_where_matches_with_encryption,
     try_materialized_add_actions_partition_mem_table, update_datafusion_session,
 };
 use crate::errors::{DeltaResult, DeltaTableError};
@@ -109,6 +109,8 @@ pub struct DeleteBuilder {
     writer_properties: DeltaWriterProperties,
     /// Commit properties and configuration
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 impl std::fmt::Debug for DeleteBuilder {
@@ -226,7 +228,27 @@ impl DeleteBuilder {
             session_fallback_policy: SessionFallbackPolicy::default(),
             commit_properties: CommitProperties::default(),
             writer_properties: DeltaWriterProperties::default(),
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt matched files and encrypt rewritten files.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// A predicate that determines if a record is deleted
@@ -302,6 +324,9 @@ impl std::future::IntoFuture for DeleteBuilder {
             PROTOCOL.check_append_only(&snapshot)?;
             PROTOCOL.can_write_to(&snapshot)?;
 
+            let encryption = this.encryption;
+            let op_encryption = encryption.clone();
+
             let parent = this.log_store.clone();
             let (state, metrics) = with_operation(&parent, |log_store| async move {
                 let (session, _) = resolve_session_state(
@@ -343,12 +368,15 @@ impl std::future::IntoFuture for DeleteBuilder {
                 } else {
                     this.writer_properties.clone()
                 };
+                let writer_properties =
+                    op_encryption.apply_to_writer_properties(writer_properties);
                 let (actions, metrics) = execute(
                     predicate,
                     log_store.clone(),
                     snapshot.clone(),
                     &session,
                     writer_properties,
+                    &op_encryption,
                 )
                 .await?;
 
@@ -375,7 +403,7 @@ impl std::future::IntoFuture for DeleteBuilder {
             })
             .await?;
 
-            Ok((DeltaTable::new_with_state(parent, state), metrics))
+            Ok((DeltaTable::new_with_state(parent, state, encryption), metrics))
         })
     }
 }
@@ -432,6 +460,7 @@ async fn execute(
     snapshot: EagerSnapshot,
     session: &dyn Session,
     writer_properties: DeltaWriterProperties,
+    encryption: &crate::table::encryption::TableEncryption,
 ) -> DeltaResult<(Vec<Action>, DeleteMetrics)> {
     let eager_snapshot = snapshot;
     let snapshot = eager_snapshot.snapshot();
@@ -538,8 +567,14 @@ async fn execute(
         return Ok((full_file.removes, metrics));
     }
 
-    let maybe_scan_plan =
-        scan_files_where_matches(session, snapshot, log_store.clone(), predicate).await?;
+    let maybe_scan_plan = scan_files_where_matches_with_encryption(
+        session,
+        snapshot,
+        log_store.clone(),
+        predicate,
+        encryption,
+    )
+    .await?;
     metrics.scan_time_ms = Instant::now().duration_since(scan_start).as_millis() as u64;
 
     let Some(files_scan) = maybe_scan_plan else {

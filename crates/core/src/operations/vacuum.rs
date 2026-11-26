@@ -47,6 +47,7 @@ use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
 use crate::protocol::DeltaOperation;
 use crate::table::config::TablePropertiesExt as _;
+use crate::table::encryption::TableEncryption;
 use crate::table::state::DeltaTableState;
 
 const DEFAULT_VACUUM_LIST_CONCURRENCY: usize = 10;
@@ -223,6 +224,8 @@ pub struct VacuumBuilder {
     clock: Option<Arc<dyn Clock>>,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 /// Details for the Vacuum operation including which files were
@@ -270,7 +273,13 @@ impl VacuumBuilder {
             parallel_scan: true,
             clock: None,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Override the default retention period for which files are deleted.
@@ -562,7 +571,11 @@ impl std::future::IntoFuture for VacuumBuilder {
 
             if this.dry_run {
                 return Ok((
-                    DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
+                    DeltaTable::new_with_state(
+                        this.log_store,
+                        DeltaTableState::new(snapshot),
+                        this.encryption,
+                    ),
                     VacuumMetrics {
                         files_deleted: plan.files_to_delete.iter().map(|f| f.to_string()).collect(),
                         dry_run: true,
@@ -572,7 +585,11 @@ impl std::future::IntoFuture for VacuumBuilder {
 
             if plan.files_to_delete.is_empty() {
                 return Ok((
-                    DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
+                    DeltaTable::new_with_state(
+                        this.log_store,
+                        DeltaTableState::new(snapshot),
+                        this.encryption,
+                    ),
                     Default::default(),
                 ));
             }
@@ -587,7 +604,10 @@ impl std::future::IntoFuture for VacuumBuilder {
             })
             .await?;
 
-            Ok((DeltaTable::new_with_state(parent, state), metrics))
+            Ok((
+                DeltaTable::new_with_state(parent, state, this.encryption),
+                metrics,
+            ))
         })
     }
 }

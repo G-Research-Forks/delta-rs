@@ -504,6 +504,8 @@ pub struct DeltaScan {
     file_selection: Option<FileSelection>,
     #[serde(skip)]
     runtime_file_filter: Option<RuntimeFileFilter>,
+    #[serde(skip)]
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 /// Deletion vector selection for one data file.
@@ -574,6 +576,7 @@ impl DeltaScan {
             log_store: None,
             file_selection: None,
             runtime_file_filter: None,
+            encryption: crate::table::encryption::TableEncryption::none(),
         })
     }
 
@@ -634,6 +637,25 @@ impl DeltaScan {
     /// Attach the runtime log store handle required for session setup on read paths and writes.
     pub(crate) fn with_log_store(mut self, log_store: impl Into<LogStoreRef>) -> Self {
         self.log_store = Some(log_store.into());
+        self
+    }
+
+    /// Attach a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used for reads and `INSERT INTO` writes on this scan provider.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
         self
     }
 
@@ -841,6 +863,7 @@ impl TableProvider for DeltaScan {
             limit,
             resolved_file_selection.as_ref(),
             self.runtime_file_filter.as_ref(),
+            &self.encryption,
         )
         .await
     }
@@ -876,7 +899,8 @@ impl TableProvider for DeltaScan {
             }
         };
 
-        let data_sink = DeltaDataSink::new(log_store, snapshot, save_mode);
+        let data_sink = DeltaDataSink::new(log_store, snapshot, save_mode)
+            .with_table_encryption(self.encryption.clone());
 
         Ok(Arc::new(DataSinkExec::new(
             input,

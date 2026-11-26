@@ -69,6 +69,8 @@ use crate::logstore::with_operation;
 use crate::protocol::{DeltaOperation, SaveMode};
 use uuid::Uuid;
 
+#[cfg(feature = "encryption")]
+pub mod encryption;
 pub(crate) mod execution;
 pub(crate) mod generated_columns;
 pub(crate) mod metrics;
@@ -171,6 +173,8 @@ pub struct WriteBuilder {
     description: Option<String>,
     /// Configurations of the delta table, only used when table doesn't exist
     configuration: HashMap<String, Option<String>>,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -211,7 +215,27 @@ impl WriteBuilder {
             name: None,
             description: None,
             configuration: Default::default(),
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to encrypt written files and decrypt any files read during an overwrite rewrite.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Specify the behavior when a table exists at location
@@ -563,6 +587,7 @@ impl std::future::IntoFuture for WriteBuilder {
                     return Err(WriteError::MissingData.into());
                 };
 
+                let returned_encryption = this.encryption.clone();
                 let parent = this.log_store.clone();
                 let state = with_operation(&parent, |log_store| async move {
                     // Sets the internal marker column of this write apart from input columns.
@@ -604,6 +629,7 @@ impl std::future::IntoFuture for WriteBuilder {
                         this.mode,
                         &prepared_write,
                         write_id,
+                        &this.encryption,
                     )
                     .await?;
 
@@ -636,6 +662,10 @@ impl std::future::IntoFuture for WriteBuilder {
                     let (sink_plan, contains_cdc, insert_marker_column) =
                         overwrite_plan.build_sink_plan()?;
                     let source_plan = session.create_physical_plan(&sink_plan).await?;
+
+                    let writer_properties = this
+                        .encryption
+                        .apply_to_writer_properties(writer_properties);
 
                     // Here we need to validate if the new data conforms to a predicate if one is provided
                     let (add_actions, _) = write_execution_plan_v2(
@@ -699,7 +729,11 @@ impl std::future::IntoFuture for WriteBuilder {
                 })
                 .await?;
 
-                Ok(DeltaTable::new_with_state(parent, state))
+                Ok(DeltaTable::new_with_state(
+                    parent,
+                    state,
+                    returned_encryption,
+                ))
             }
             .instrument(tracing::info_span!(
                 "write_operation",
@@ -756,6 +790,7 @@ mod tests {
         let table = DeltaTable::new_with_state(
             table.log_store.clone(),
             table.state.as_ref().unwrap().clone(),
+            table.encryption.clone(),
         );
         let ctx = SessionContext::new();
         table.update_datafusion_session(&ctx.state()).unwrap();
@@ -2202,7 +2237,11 @@ mod tests {
         assert!(table.is_err());
 
         // Verify that table state hasn't changed
-        let table = DeltaTable::new_with_state(table_logstore, table_state);
+        let table = DeltaTable::new_with_state(
+            table_logstore,
+            table_state,
+            crate::table::encryption::TableEncryption::none(),
+        );
         assert_eq!(table.get_latest_version().await.unwrap(), 0);
     }
 
@@ -2249,7 +2288,11 @@ mod tests {
             .await;
         assert!(result.is_err());
 
-        let table = DeltaTable::new_with_state(table_logstore, table_state);
+        let table = DeltaTable::new_with_state(
+            table_logstore,
+            table_state,
+            crate::table::encryption::TableEncryption::none(),
+        );
         assert_eq!(table.get_latest_version().await.unwrap(), 0);
     }
 

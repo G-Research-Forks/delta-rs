@@ -2,6 +2,8 @@
 // https://github.com/delta-io/delta/blob/master/core/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala
 
 use std::collections::HashMap;
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+use std::sync::Arc;
 
 use delta_kernel::schema::{ColumnMetadataKey, MetadataValue};
 use delta_kernel::table_features::{ColumnMappingMode, assign_column_mapping_metadata};
@@ -18,6 +20,7 @@ use crate::logstore::with_operation;
 use crate::protocol::{DeltaOperation, SaveMode};
 use crate::table::builder::ensure_table_uri;
 use crate::table::config::TableProperty;
+use crate::table::encryption::TableEncryption;
 use crate::table::normalize_table_url;
 use crate::{DeltaTable, DeltaTableBuilder};
 
@@ -88,6 +91,7 @@ pub struct CreateBuilder {
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
     raise_if_key_not_exists: bool,
+    encryption: TableEncryption,
 }
 
 impl Default for CreateBuilder {
@@ -112,7 +116,24 @@ impl CreateBuilder {
             configuration: Default::default(),
             commit_properties: CommitProperties::default(),
             raise_if_key_not_exists: true,
+            encryption: TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// attached to the created [`DeltaTable`].
+    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Specify the table name. Optionally qualified with
@@ -290,6 +311,7 @@ impl CreateBuilder {
                     .build()?,
             )
         };
+        let table = table.with_table_encryption(self.encryption);
 
         let mut configuration: HashMap<String, String> = self
             .configuration

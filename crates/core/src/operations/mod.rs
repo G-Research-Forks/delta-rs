@@ -91,6 +91,7 @@ pub(crate) async fn commit_actions_in_scope(
     commit_properties: CommitProperties,
     actions: Vec<Action>,
     operation: DeltaOperation,
+    encryption: crate::table::encryption::TableEncryption,
 ) -> DeltaResult<DeltaTable> {
     let state = with_operation(parent, |log_store| async move {
         let commit = CommitBuilder::from(commit_properties)
@@ -100,7 +101,11 @@ pub(crate) async fn commit_actions_in_scope(
         Ok(commit.snapshot())
     })
     .await?;
-    Ok(DeltaTable::new_with_state(parent.clone(), state))
+    Ok(DeltaTable::new_with_state(
+        parent.clone(),
+        state,
+        encryption,
+    ))
 }
 
 impl DeltaTable {
@@ -144,72 +149,128 @@ impl DeltaTable {
     /// Create a new Delta table at this location, returning a [`CreateBuilder`].
     #[must_use]
     pub fn create(&self) -> CreateBuilder {
-        CreateBuilder::default().with_log_store(self.log_store())
+        CreateBuilder::default()
+            .with_log_store(self.log_store())
+            .with_table_encryption(self.encryption.clone())
     }
 
     /// Restore the table to an earlier version or timestamp, returning a [`RestoreBuilder`].
     #[must_use]
     pub fn restore(self) -> RestoreBuilder {
-        RestoreBuilder::new(
-            self.log_store(),
-            self.state.clone().map(|state| state.snapshot),
-        )
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        RestoreBuilder::new(log_store, state.map(|state| state.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Vacuum stale files from delta table
     #[must_use]
     pub fn vacuum(self) -> VacuumBuilder {
-        VacuumBuilder::new(
-            self.log_store(),
-            self.state.clone().map(|state| state.snapshot),
-        )
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        VacuumBuilder::new(log_store, state.map(|state| state.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Audit active files with files present on the filesystem
     #[must_use]
     pub fn filesystem_check(self) -> FileSystemCheckBuilder {
-        FileSystemCheckBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        FileSystemCheckBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Enable a table feature for a table
     #[must_use]
     pub fn add_feature(self) -> AddTableFeatureBuilder {
-        AddTableFeatureBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        AddTableFeatureBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Set table properties
     #[must_use]
     pub fn set_tbl_properties(self) -> SetTablePropertiesBuilder {
-        SetTablePropertiesBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        SetTablePropertiesBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Add new columns
     #[must_use]
     pub fn add_columns(self) -> AddColumnBuilder {
-        AddColumnBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        AddColumnBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Update field metadata
     #[must_use]
     pub fn update_field_metadata(self) -> UpdateFieldMetadataBuilder {
-        UpdateFieldMetadataBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        UpdateFieldMetadataBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Drop the `NOT NULL` constraint on a column, making it nullable
     #[must_use]
     pub fn drop_column_not_null(self) -> DropColumnNotNullBuilder {
-        DropColumnNotNullBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        DropColumnNotNullBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Update table metadata
     #[must_use]
     pub fn update_table_metadata(self) -> UpdateTableMetadataBuilder {
-        UpdateTableMetadataBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        UpdateTableMetadataBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Generate a symlink_format_manifest for other engines
     pub fn generate(self) -> GenerateBuilder {
-        GenerateBuilder::new(self.log_store(), self.state.map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        GenerateBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 }
 
@@ -222,37 +283,68 @@ impl DeltaTable {
             self.log_store(),
             self.state.clone().map(|state| state.snapshot),
         )
+        .with_table_encryption(self.encryption.clone())
     }
 
     /// Load a table with CDF Enabled
     #[must_use]
     pub fn scan_cdf(self) -> CdfLoadBuilder {
-        CdfLoadBuilder::new(self.log_store(), self.state.map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        CdfLoadBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Write the given record batches to the table, returning a [`WriteBuilder`].
     #[must_use]
     pub fn write(self, batches: impl IntoIterator<Item = RecordBatch>) -> WriteBuilder {
-        WriteBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        WriteBuilder::new(log_store, state.map(|s| s.snapshot))
             .with_input_batches(batches)
+            .with_table_encryption(encryption)
     }
 
     /// Audit active files with files present on the filesystem
     #[must_use]
     pub fn optimize<'a>(self) -> OptimizeBuilder<'a> {
-        OptimizeBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        OptimizeBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Delete data from Delta table
     #[must_use]
     pub fn delete(self) -> DeleteBuilder {
-        DeleteBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        DeleteBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Update data from Delta table
     #[must_use]
     pub fn update(self) -> UpdateBuilder {
-        UpdateBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        UpdateBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Update data from Delta table
@@ -262,24 +354,37 @@ impl DeltaTable {
         source: datafusion::prelude::DataFrame,
         predicate: E,
     ) -> MergeBuilder {
-        MergeBuilder::new(
-            self.log_store(),
-            self.state.clone().map(|s| s.snapshot),
-            predicate.into(),
-            source,
-        )
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        MergeBuilder::new(log_store, state.map(|s| s.snapshot), predicate.into(), source)
+            .with_table_encryption(encryption)
     }
 
     /// Add a check constraint to a table
     #[must_use]
     pub fn add_constraint(self) -> ConstraintBuilder {
-        ConstraintBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        ConstraintBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 
     /// Drops constraints from a table
     #[must_use]
     pub fn drop_constraints(self) -> DropConstraintBuilder {
-        DropConstraintBuilder::new(self.log_store(), self.state.clone().map(|s| s.snapshot))
+        let Self {
+            log_store,
+            state,
+            encryption,
+        } = self;
+        DropConstraintBuilder::new(log_store, state.map(|s| s.snapshot))
+            .with_table_encryption(encryption)
     }
 }
 

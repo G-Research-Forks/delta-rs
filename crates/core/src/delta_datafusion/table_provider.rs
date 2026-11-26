@@ -331,6 +331,7 @@ pub struct TableProviderBuilder {
     runtime_file_filter: Option<next::RuntimeFileFilter>,
     file_sort_order: Option<Vec<FileSortColumn>>,
     assume_no_overlap_on_sort: bool,
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 impl fmt::Debug for TableProviderBuilder {
@@ -347,6 +348,7 @@ impl fmt::Debug for TableProviderBuilder {
             .field("runtime_file_filter", &self.runtime_file_filter)
             .field("file_sort_order", &self.file_sort_order)
             .field("assume_no_overlap_on_sort", &self.assume_no_overlap_on_sort)
+            .field("has_encryption_factory", &self.encryption.is_configured())
             .finish()
     }
 }
@@ -371,6 +373,7 @@ impl TableProviderBuilder {
             runtime_file_filter: None,
             file_sort_order: None,
             assume_no_overlap_on_sort: false,
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
     }
 
@@ -623,6 +626,25 @@ impl TableProviderBuilder {
         self
     }
 
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used for scans and `INSERT INTO` writes on the built table provider.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
+    }
+
     /// Consume the builder and resolve it into an executable [`next::DeltaScan`].
     pub async fn build(self) -> Result<next::DeltaScan> {
         let TableProviderBuilder {
@@ -637,6 +659,7 @@ impl TableProviderBuilder {
             runtime_file_filter,
             file_sort_order,
             assume_no_overlap_on_sort,
+            encryption,
         } = self;
 
         let mut config = session
@@ -709,6 +732,8 @@ impl TableProviderBuilder {
             provider = provider.with_runtime_file_filter(filter);
         }
 
+        provider = provider.with_table_encryption(encryption);
+
         Ok(provider)
     }
 }
@@ -728,7 +753,9 @@ impl DeltaTable {
     ///
     /// See [`TableProviderBuilder`] for options when building the provider.
     pub fn table_provider(&self) -> TableProviderBuilder {
-        let mut builder = TableProviderBuilder::new().with_log_store(self.log_store());
+        let mut builder = TableProviderBuilder::new()
+            .with_log_store(self.log_store())
+            .with_table_encryption(self.encryption.clone());
         if let Ok(state) = self.snapshot() {
             builder = builder.with_snapshot(state.snapshot().snapshot().clone());
         }

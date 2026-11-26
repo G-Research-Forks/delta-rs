@@ -33,6 +33,7 @@ use crate::kernel::{ActiveAddOptions, AddStatsPolicy, EagerSnapshot, Snapshot, r
 use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
 use crate::protocol::DeltaOperation;
+use crate::table::encryption::TableEncryption;
 use crate::table::state::DeltaTableState;
 
 /// Audit the Delta Table's active files with the underlying file system.
@@ -46,6 +47,8 @@ pub struct FileSystemCheckBuilder {
     dry_run: bool,
     /// Commit properties and configuration
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 /// Details of the FSCK operation including which files were removed from the log
@@ -103,7 +106,13 @@ impl FileSystemCheckBuilder {
             log_store,
             dry_run: false,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Only determine which add actions should be removed. A dry run will not commit actions to the Delta log
@@ -236,7 +245,11 @@ impl std::future::IntoFuture for FileSystemCheckBuilder {
             let plan = this.create_fsck_plan(snapshot.snapshot()).await?;
             if this.dry_run {
                 return Ok((
-                    DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
+                    DeltaTable::new_with_state(
+                        this.log_store,
+                        DeltaTableState::new(snapshot),
+                        this.encryption,
+                    ),
                     FileSystemCheckMetrics {
                         files_removed: plan.files_to_remove.into_iter().map(|f| f.path).collect(),
                         dry_run: true,
@@ -245,7 +258,11 @@ impl std::future::IntoFuture for FileSystemCheckBuilder {
             }
             if plan.files_to_remove.is_empty() {
                 return Ok((
-                    DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
+                    DeltaTable::new_with_state(
+                        this.log_store,
+                        DeltaTableState::new(snapshot),
+                        this.encryption,
+                    ),
                     FileSystemCheckMetrics {
                         dry_run: false,
                         files_removed: Vec::new(),
@@ -261,7 +278,11 @@ impl std::future::IntoFuture for FileSystemCheckBuilder {
             })
             .await?;
 
-            let mut table = DeltaTable::new_with_state(parent, DeltaTableState::new(snapshot));
+            let mut table = DeltaTable::new_with_state(
+                parent,
+                DeltaTableState::new(snapshot),
+                this.encryption,
+            );
             table.update_state().await?;
             Ok((table, metrics))
         })
