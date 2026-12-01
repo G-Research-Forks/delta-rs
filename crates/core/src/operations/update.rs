@@ -146,7 +146,8 @@ impl UpdateBuilder {
         mut self,
         encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
     ) -> Self {
-        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self.encryption =
+            crate::table::encryption::TableEncryption::from_factory(encryption_factory);
         self
     }
 
@@ -571,7 +572,10 @@ impl std::future::IntoFuture for UpdateBuilder {
             })
             .await?;
 
-            Ok((DeltaTable::new_with_state(parent, state, encryption), metrics))
+            Ok((
+                DeltaTable::new_with_state(parent, state, encryption),
+                metrics,
+            ))
         })
     }
 }

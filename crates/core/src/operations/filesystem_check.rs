@@ -278,11 +278,8 @@ impl std::future::IntoFuture for FileSystemCheckBuilder {
             })
             .await?;
 
-            let mut table = DeltaTable::new_with_state(
-                parent,
-                DeltaTableState::new(snapshot),
-                this.encryption,
-            );
+            let mut table =
+                DeltaTable::new_with_state(parent, DeltaTableState::new(snapshot), this.encryption);
             table.update_state().await?;
             Ok((table, metrics))
         })

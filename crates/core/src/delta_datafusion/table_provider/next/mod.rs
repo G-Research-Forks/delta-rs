@@ -650,7 +650,8 @@ impl DeltaScan {
         mut self,
         encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
     ) -> Self {
-        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self.encryption =
+            crate::table::encryption::TableEncryption::from_factory(encryption_factory);
         self
     }
 

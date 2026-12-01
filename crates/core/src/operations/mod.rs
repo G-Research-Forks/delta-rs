@@ -269,8 +269,7 @@ impl DeltaTable {
             state,
             encryption,
         } = self;
-        GenerateBuilder::new(log_store, state.map(|s| s.snapshot))
-            .with_table_encryption(encryption)
+        GenerateBuilder::new(log_store, state.map(|s| s.snapshot)).with_table_encryption(encryption)
     }
 }
 
@@ -294,8 +293,7 @@ impl DeltaTable {
             state,
             encryption,
         } = self;
-        CdfLoadBuilder::new(log_store, state.map(|s| s.snapshot))
-            .with_table_encryption(encryption)
+        CdfLoadBuilder::new(log_store, state.map(|s| s.snapshot)).with_table_encryption(encryption)
     }
 
     /// Write the given record batches to the table, returning a [`WriteBuilder`].
@@ -319,8 +317,7 @@ impl DeltaTable {
             state,
             encryption,
         } = self;
-        OptimizeBuilder::new(log_store, state.map(|s| s.snapshot))
-            .with_table_encryption(encryption)
+        OptimizeBuilder::new(log_store, state.map(|s| s.snapshot)).with_table_encryption(encryption)
     }
 
     /// Delete data from Delta table
@@ -331,8 +328,7 @@ impl DeltaTable {
             state,
             encryption,
         } = self;
-        DeleteBuilder::new(log_store, state.map(|s| s.snapshot))
-            .with_table_encryption(encryption)
+        DeleteBuilder::new(log_store, state.map(|s| s.snapshot)).with_table_encryption(encryption)
     }
 
     /// Update data from Delta table
@@ -343,8 +339,7 @@ impl DeltaTable {
             state,
             encryption,
         } = self;
-        UpdateBuilder::new(log_store, state.map(|s| s.snapshot))
-            .with_table_encryption(encryption)
+        UpdateBuilder::new(log_store, state.map(|s| s.snapshot)).with_table_encryption(encryption)
     }
 
     /// Update data from Delta table
@@ -359,8 +354,13 @@ impl DeltaTable {
             state,
             encryption,
         } = self;
-        MergeBuilder::new(log_store, state.map(|s| s.snapshot), predicate.into(), source)
-            .with_table_encryption(encryption)
+        MergeBuilder::new(
+            log_store,
+            state.map(|s| s.snapshot),
+            predicate.into(),
+            source,
+        )
+        .with_table_encryption(encryption)
     }
 
     /// Add a check constraint to a table

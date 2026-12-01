@@ -228,8 +228,10 @@ impl TableEncryption {
     ) -> DeltaResult<DFParquetMetadata<'a>> {
         #[cfg(feature = "encryption")]
         {
-            Ok(reader
-                .with_decryption_properties(self.file_decryption_properties(file_path).await?))
+            Ok(
+                reader
+                    .with_decryption_properties(self.file_decryption_properties(file_path).await?),
+            )
         }
         #[cfg(not(feature = "encryption"))]
         {

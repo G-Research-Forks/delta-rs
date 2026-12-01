@@ -239,7 +239,8 @@ impl DeleteBuilder {
         mut self,
         encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
     ) -> Self {
-        self.encryption = crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self.encryption =
+            crate::table::encryption::TableEncryption::from_factory(encryption_factory);
         self
     }
 
@@ -368,8 +369,7 @@ impl std::future::IntoFuture for DeleteBuilder {
                 } else {
                     this.writer_properties.clone()
                 };
-                let writer_properties =
-                    op_encryption.apply_to_writer_properties(writer_properties);
+                let writer_properties = op_encryption.apply_to_writer_properties(writer_properties);
                 let (actions, metrics) = execute(
                     predicate,
                     log_store.clone(),
@@ -403,7 +403,10 @@ impl std::future::IntoFuture for DeleteBuilder {
             })
             .await?;
 
-            Ok((DeltaTable::new_with_state(parent, state, encryption), metrics))
+            Ok((
+                DeltaTable::new_with_state(parent, state, encryption),
+                metrics,
+            ))
         })
     }
 }

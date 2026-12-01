@@ -263,7 +263,11 @@ impl std::future::IntoFuture for ConstraintBuilder {
             })
             .await?;
 
-            Ok(DeltaTable::new_with_state(parent, state, returned_encryption))
+            Ok(DeltaTable::new_with_state(
+                parent,
+                state,
+                returned_encryption,
+            ))
         })
     }
 }

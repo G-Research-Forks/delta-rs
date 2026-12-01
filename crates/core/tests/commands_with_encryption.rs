@@ -954,7 +954,8 @@ async fn test_blind_delta_table_with_encryption() -> DeltaResult<()> {
 }
 
 #[tokio::test]
-async fn test_partitioned_table_relative_paths_match_across_write_scan_and_cdf() -> DeltaResult<()> {
+async fn test_partitioned_table_relative_paths_match_across_write_scan_and_cdf() -> DeltaResult<()>
+{
     let temp_dir = TempDir::new().unwrap();
     let uri = temp_dir.path().to_str().unwrap();
     let factory = mock_kms_factory();
@@ -1001,8 +1002,7 @@ async fn test_partitioned_table_relative_paths_match_across_write_scan_and_cdf()
     ];
     assert_batches_sorted_eq!(&expected, &batches);
 
-    let cdf_provider =
-        DeltaCdfTableProvider::try_new(table.scan_cdf().with_starting_version(0))?;
+    let cdf_provider = DeltaCdfTableProvider::try_new(table.scan_cdf().with_starting_version(0))?;
     let ctx = SessionContext::new();
     let cdf_batches = ctx.read_table(Arc::new(cdf_provider))?.collect().await?;
     let total_cdf_rows: usize = cdf_batches.iter().map(RecordBatch::num_rows).sum();

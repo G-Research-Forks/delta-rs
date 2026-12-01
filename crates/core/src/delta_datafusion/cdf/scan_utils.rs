@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use crate::DeltaResult;
 use crate::delta_datafusion::cdf::{CHANGE_TYPE_COL, CdcDataSpec, FileAction, ResolvedPair};
-use crate::table::encryption::TableEncryption;
 use crate::delta_datafusion::{get_null_of_arrow_type, to_correct_scalar_value};
+use crate::table::encryption::TableEncryption;
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use chrono::{TimeZone, Utc};
