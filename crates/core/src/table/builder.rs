@@ -162,6 +162,10 @@ impl DeltaTableBuilder {
     }
 
     /// Set a Parquet [`EncryptionFactory`] to use when reading and writing data files in this table.
+    ///
+    /// `file_path` passed to the factory is relative to the table root across writes, scans,
+    /// deletion vector footer reads, and change data feed reads (or the raw object-store path
+    /// for external files outside the table root).
     #[cfg(all(feature = "datafusion", feature = "encryption"))]
     pub fn with_encryption_factory(
         mut self,

@@ -17,7 +17,9 @@ use crate::errors::{DeltaResult, DeltaTableError};
 /// A [`WriterPropertiesLayer`] that requests per-file Parquet encryption properties from a
 /// DataFusion [`EncryptionFactory`] using default [`EncryptionFactoryOptions`].
 ///
-/// Refuses to write a plaintext file if the factory returns `Ok(None)`.
+/// The `file_path` passed to the factory is relative to the table root (matching read paths
+/// normalized for table-local files). Refuses to write a plaintext file if the factory
+/// returns `Ok(None)`.
 #[derive(Debug, Clone)]
 pub struct EncryptionFactoryLayer {
     encryption_factory: Arc<dyn EncryptionFactory>,

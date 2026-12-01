@@ -1278,6 +1278,10 @@ async fn get_data_scan_plan(
     let mut dv_metadata_caches: HashMap<ObjectStoreUrl, Arc<FileMetadataCache>> = HashMap::new();
     let mut uses_dv_cache = vec![false; partitioned_files.len()];
 
+    let table_root = scan_plan.table_configuration().table_root();
+    let table_root_store_url = table_root.as_object_store_url();
+    let table_root_prefix = object_store::path::Path::from_url_path(table_root.path()).ok();
+
     let dv_state = if has_deletion_vectors {
         let file_id_name = scan_plan.contract.file_id_field.name();
         if file_id_name == PHYSICAL_POSITION_COLUMN
@@ -1334,12 +1338,17 @@ async fn get_data_scan_plan(
                         .get(&store_url)
                         .expect("selected store must have a scan-local metadata cache"),
                 );
+                let dv_encryption = if store_url == table_root_store_url {
+                    encryption.for_table_root(table_root_prefix.as_ref())
+                } else {
+                    encryption.clone()
+                };
                 async move {
                     let store = session.runtime_env().object_store(&store_url)?;
                     let reader = DFParquetMetadata::new(store.as_ref(), &object_meta)
                         .with_file_metadata_cache(Some(cache))
                         .with_page_index_policy(Some(PageIndexPolicy::Skip));
-                    let reader = encryption
+                    let reader = dv_encryption
                         .metadata_reader(reader, &object_meta.location)
                         .await
                         .map_err(DataFusionError::from)?;
@@ -1407,6 +1416,9 @@ async fn get_data_scan_plan(
     } else {
         OverlapPolicy::Prove
     };
+    let table_root_for_scan = table_root_prefix
+        .as_ref()
+        .map(|prefix| (&table_root_store_url, prefix));
     let (pq_plan, assumed_ordering) = get_read_plan_with_encryption(
         session,
         files_by_store,
@@ -1419,6 +1431,7 @@ async fn get_data_scan_plan(
         file_sort_order.as_ref(),
         overlap,
         encryption,
+        table_root_for_scan,
     )
     .await?;
     let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
@@ -1705,6 +1718,7 @@ async fn get_read_plan(
         file_sort_order,
         overlap,
         &TableEncryption::none(),
+        None,
     )
     .await
 }
@@ -1736,6 +1750,7 @@ async fn get_read_plan_with_encryption(
     // [`OverlapPolicy::Prove`] below when the files span several stores.
     overlap: OverlapPolicy,
     encryption: &TableEncryption,
+    table_root: Option<(&ObjectStoreUrl, &object_store::path::Path)>,
     // Returns the read plan, plus the ordering (over `parquet_read_schema`) its
     // partitions follow only by virtue of that assumption, if any.
 ) -> Result<(Arc<dyn ExecutionPlan>, Option<LexOrdering>)> {
@@ -1797,7 +1812,13 @@ async fn get_read_plan_with_encryption(
             builder.build()
         };
         let full_table_schema = table_schema.table_schema().clone();
-        let mut file_source = encryption.apply_to_parquet_source(
+        let store_encryption = match table_root {
+            Some((root_store_url, root_prefix)) if &store_url == root_store_url => {
+                encryption.for_table_root(Some(root_prefix))
+            }
+            _ => encryption.clone(),
+        };
+        let mut file_source = store_encryption.apply_to_parquet_source(
             ParquetSource::new(table_schema)
                 .with_table_parquet_options(pq_options.clone())
                 .with_parquet_file_reader_factory(reader_factory),

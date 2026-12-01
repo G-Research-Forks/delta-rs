@@ -642,6 +642,9 @@ impl DeltaScan {
 
     /// Attach a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
     /// used for reads and `INSERT INTO` writes on this scan provider.
+    ///
+    /// `file_path` passed to the factory is relative to the table root (or the raw object-store
+    /// path for external files outside the table root).
     #[cfg(feature = "encryption")]
     pub fn with_encryption_factory(
         mut self,

@@ -48,11 +48,10 @@ impl EncryptionFactory for MockKmsClient {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&file_idx.to_le_bytes());
         let key = key.to_vec();
-        let filename = Path::from(file_path.filename().unwrap_or(file_path.as_ref()));
         self.encryption_keys
             .lock()
             .unwrap()
-            .insert(filename, key.clone());
+            .insert(file_path.clone(), key.clone());
         Ok(Some(FileEncryptionProperties::builder(key).build()?))
     }
 
@@ -61,12 +60,11 @@ impl EncryptionFactory for MockKmsClient {
         _config: &EncryptionFactoryOptions,
         file_path: &Path,
     ) -> deltalake::datafusion::error::Result<Option<Arc<FileDecryptionProperties>>> {
-        let filename = Path::from(file_path.filename().unwrap_or(file_path.as_ref()));
         let key = self
             .encryption_keys
             .lock()
             .unwrap()
-            .get(&filename)
+            .get(file_path)
             .cloned()
             .ok_or_else(|| {
                 DataFusionError::Execution(format!("No encryption key found for file: {file_path}"))

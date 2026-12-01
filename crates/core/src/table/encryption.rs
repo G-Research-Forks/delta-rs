@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 #[cfg(all(feature = "datafusion", feature = "encryption"))]
+use arrow_schema::SchemaRef;
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
 use datafusion::config::EncryptionFactoryOptions;
 #[cfg(feature = "datafusion")]
 use datafusion::datasource::physical_plan::ParquetSource;
@@ -17,6 +19,8 @@ use object_store::path::Path;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 #[cfg(all(feature = "datafusion", feature = "encryption"))]
 use parquet::encryption::decrypt::FileDecryptionProperties;
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+use parquet::encryption::encrypt::FileEncryptionProperties;
 
 use crate::datafile::DeltaWriterProperties;
 #[cfg(feature = "datafusion")]
@@ -97,8 +101,75 @@ impl TableEncryption {
     }
 }
 
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+fn table_relative_path(file_path: &Path, table_root_prefix: &Path) -> Path {
+    file_path
+        .prefix_match(table_root_prefix)
+        .map(Path::from_iter)
+        .unwrap_or_else(|| file_path.clone())
+}
+
+/// Adapts an [`EncryptionFactory`] so object-store paths under `table_root_prefix` are
+/// normalized to table-relative paths, matching the paths passed on the write side.
+/// Paths outside `table_root_prefix` (for example external files) are forwarded unchanged.
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[derive(Debug)]
+struct TableRelativeEncryptionFactory {
+    inner: Arc<dyn EncryptionFactory>,
+    table_root_prefix: Path,
+}
+
+#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[async_trait::async_trait]
+impl EncryptionFactory for TableRelativeEncryptionFactory {
+    async fn get_file_encryption_properties(
+        &self,
+        config: &EncryptionFactoryOptions,
+        schema: &SchemaRef,
+        file_path: &Path,
+    ) -> datafusion::common::Result<Option<Arc<FileEncryptionProperties>>> {
+        let path = table_relative_path(file_path, &self.table_root_prefix);
+        self.inner
+            .get_file_encryption_properties(config, schema, &path)
+            .await
+    }
+
+    async fn get_file_decryption_properties(
+        &self,
+        config: &EncryptionFactoryOptions,
+        file_path: &Path,
+    ) -> datafusion::common::Result<Option<Arc<FileDecryptionProperties>>> {
+        let path = table_relative_path(file_path, &self.table_root_prefix);
+        self.inner
+            .get_file_decryption_properties(config, &path)
+            .await
+    }
+}
+
 #[cfg(feature = "datafusion")]
 impl TableEncryption {
+    /// Return a view of `self` whose factory receives paths relative to `table_root_prefix`,
+    /// falling back to the raw object-store path when a file lies outside the table root.
+    pub(crate) fn for_table_root(&self, table_root_prefix: Option<&Path>) -> Self {
+        #[cfg(feature = "encryption")]
+        {
+            match (&self.factory, table_root_prefix) {
+                (Some(factory), Some(prefix)) if !prefix.as_ref().is_empty() => Self {
+                    factory: Some(Arc::new(TableRelativeEncryptionFactory {
+                        inner: Arc::clone(factory),
+                        table_root_prefix: prefix.clone(),
+                    })),
+                },
+                _ => self.clone(),
+            }
+        }
+        #[cfg(not(feature = "encryption"))]
+        {
+            let _ = table_root_prefix;
+            Self::default()
+        }
+    }
+
     /// Attach the encryption factory to `source` so DataFusion decrypts the files it reads.
     pub(crate) fn apply_to_parquet_source(&self, source: ParquetSource) -> ParquetSource {
         #[cfg(feature = "encryption")]
@@ -165,5 +236,35 @@ impl TableEncryption {
             let _ = file_path;
             Ok(reader)
         }
+    }
+}
+
+#[cfg(all(test, feature = "datafusion", feature = "encryption"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_table_relative_path() {
+        let root = Path::from_url_path("/tmp/my%20dir/tbl/").unwrap();
+
+        let file = Path::from_url_path("/tmp/my%20dir/tbl/part-00000.parquet").unwrap();
+        assert_eq!(
+            table_relative_path(&file, &root),
+            Path::from("part-00000.parquet")
+        );
+
+        let partitioned =
+            Path::from_url_path("/tmp/my%20dir/tbl/p=foo%20bar/part-00000.parquet").unwrap();
+        assert_eq!(
+            table_relative_path(&partitioned, &root),
+            Path::from("p=foo bar/part-00000.parquet")
+        );
+
+        let external = Path::from_url_path("/other/bucket/part-00000.parquet").unwrap();
+        assert_eq!(table_relative_path(&external, &root), external);
+
+        let empty_root = Path::from_url_path("/").unwrap();
+        let top_level = Path::from("part-00000.parquet");
+        assert_eq!(table_relative_path(&top_level, &empty_root), top_level);
     }
 }

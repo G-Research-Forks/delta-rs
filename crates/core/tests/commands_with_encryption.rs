@@ -73,11 +73,10 @@ impl EncryptionFactory for MockKmsClient {
         file_path: &Path,
     ) -> datafusion::error::Result<Option<Arc<FileEncryptionProperties>>> {
         let key = uuid::Uuid::new_v4().as_bytes().to_vec();
-        let filename = Path::from(file_path.filename().unwrap_or(file_path.as_ref()));
         self.encryption_keys
             .lock()
             .unwrap()
-            .insert(filename, key.clone());
+            .insert(file_path.clone(), key.clone());
 
         let mut builder = FileEncryptionProperties::builder(key.clone())
             .with_plaintext_footer(self.plaintext_footer);
@@ -92,12 +91,11 @@ impl EncryptionFactory for MockKmsClient {
         _config: &EncryptionFactoryOptions,
         file_path: &Path,
     ) -> datafusion::error::Result<Option<Arc<FileDecryptionProperties>>> {
-        let filename = Path::from(file_path.filename().unwrap_or(file_path.as_ref()));
         let key = self
             .encryption_keys
             .lock()
             .unwrap()
-            .get(&filename)
+            .get(file_path)
             .cloned()
             .ok_or_else(|| {
                 DataFusionError::Execution(format!("No encryption key found for file: {file_path}"))
@@ -950,5 +948,62 @@ async fn test_blind_delta_table_with_encryption() -> DeltaResult<()> {
     ];
     assert_batches_sorted_eq!(&expected, &batches);
     assert!(read_table(uri, None).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_partitioned_table_relative_paths_match_across_write_scan_and_cdf() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "part".to_string(),
+                DataType::Primitive(PrimitiveType::String),
+                false,
+            ),
+            StructField::new(
+                "val".to_string(),
+                DataType::Primitive(PrimitiveType::Integer),
+                false,
+            ),
+        ])
+        .with_partition_columns(["part"])
+        .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+        .await?;
+
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("part", ArrowDataType::Utf8, false),
+        Field::new("val", ArrowDataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["alpha", "beta gamma"])),
+            Arc::new(Int32Array::from(vec![1, 2])),
+        ],
+    )?;
+
+    let table = table.write(vec![batch]).await?;
+    let batches = read_table(uri, Some(&factory)).await?;
+    let expected = [
+        "+------------+-----+",
+        "| part       | val |",
+        "+------------+-----+",
+        "| alpha      | 1   |",
+        "| beta gamma | 2   |",
+        "+------------+-----+",
+    ];
+    assert_batches_sorted_eq!(&expected, &batches);
+
+    let cdf_provider =
+        DeltaCdfTableProvider::try_new(table.scan_cdf().with_starting_version(0))?;
+    let ctx = SessionContext::new();
+    let cdf_batches = ctx.read_table(Arc::new(cdf_provider))?.collect().await?;
+    let total_cdf_rows: usize = cdf_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_cdf_rows, 2);
     Ok(())
 }
