@@ -21,10 +21,12 @@ use datafusion::{
     logical_expr::{col, lit},
     prelude::SessionContext,
 };
-use deltalake_core::delta_datafusion::DeltaCdfTableProvider;
+use deltalake_core::datafile::DeltaWriterProperties;
+use deltalake_core::delta_datafusion::{DeltaCdfTableProvider, create_session};
+use deltalake_core::kernel::transaction::CommitProperties;
 use deltalake_core::kernel::{DataType, MetadataValue, PrimitiveType, StructField, TableFeatures};
 use deltalake_core::operations::collect_sendable_stream;
-use deltalake_core::operations::optimize::OptimizeType;
+use deltalake_core::operations::optimize::{OptimizeType, create_merge_plan};
 use deltalake_core::operations::update_table_metadata::TableMetadataUpdate;
 use deltalake_core::parquet::encryption::decrypt::FileDecryptionProperties;
 use deltalake_core::parquet::encryption::encrypt::FileEncryptionProperties;
@@ -1005,5 +1007,43 @@ async fn test_partitioned_table_relative_paths_match_across_write_scan_and_cdf()
     let cdf_batches = ctx.read_table(Arc::new(cdf_provider))?.collect().await?;
     let total_cdf_rows: usize = cdf_batches.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_cdf_rows, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_create_merge_plan_with_encryption() -> DeltaResult<()> {
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = create_table(uri, "merge_plan", &factory).await?;
+    let snapshot = table.snapshot()?.snapshot().clone();
+    let log_store = table.log_store();
+    let session = create_session().state();
+
+    let plan = create_merge_plan(
+        &log_store,
+        OptimizeType::Compact,
+        &snapshot,
+        &[],
+        None,
+        DeltaWriterProperties::default(),
+        session,
+    )
+    .await?
+    .with_encryption_factory(Arc::clone(&factory));
+
+    let metrics = plan
+        .execute(log_store, &snapshot, 1, None, CommitProperties::default())
+        .await?;
+    assert_eq!(metrics.num_files_added, 1);
+    assert_eq!(metrics.num_files_removed, 2);
+
+    let batches = read_table(uri, Some(&factory)).await?;
+    assert_batches_sorted_eq!(&full_table_data(), &batches);
+    assert!(
+        read_table(uri, None).await.is_err(),
+        "compacted file from create_merge_plan must remain encrypted"
+    );
     Ok(())
 }

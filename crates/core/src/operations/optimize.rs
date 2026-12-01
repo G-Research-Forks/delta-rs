@@ -456,7 +456,6 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
             PROTOCOL.can_write_to(&snapshot)?;
 
             let encryption = this.encryption;
-            let writer_properties = encryption.apply_to_writer_properties(this.writer_properties);
             let (session, _) = resolve_session_state(
                 this.session.as_deref(),
                 this.session_fallback_policy,
@@ -476,7 +475,7 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
                 &snapshot,
                 this.filters,
                 this.target_size.to_owned(),
-                writer_properties,
+                this.writer_properties,
                 session,
             )
             .await?
@@ -597,7 +596,8 @@ pub struct MergePlan {
     read_session: Arc<SessionState>,
     /// Scan config for the rewrite scans, derived from `read_session`.
     scan_config: DeltaScanConfig,
-    /// Optional client-supplied Parquet encryption configuration for reading source files.
+    /// Optional client-supplied Parquet encryption configuration for reading source files
+    /// and encrypting rewritten output files.
     encryption: crate::table::encryption::TableEncryption,
 }
 
@@ -631,7 +631,7 @@ impl PlannerStats {
 }
 
 /// Parameters passed to individual merge tasks
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MergeTaskParameters {
     /// Schema of written files
     file_schema: SchemaRef,
@@ -681,6 +681,22 @@ impl SelectedFileScanFactory {
 }
 
 impl MergePlan {
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt source files and encrypt compacted/z-ordered output files when executing
+    /// this plan.
+    ///
+    /// `file_path` passed to the factory is relative to the table root (or the raw object-store
+    /// path for external files outside the table root).
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+    ) -> Self {
+        self.encryption =
+            crate::table::encryption::TableEncryption::from_factory(encryption_factory);
+        self
+    }
+
     pub(crate) fn with_table_encryption(
         mut self,
         encryption: crate::table::encryption::TableEncryption,
@@ -875,6 +891,12 @@ impl MergePlan {
         // only registers a store for callers that run a plan directly with an unscoped store.
         update_datafusion_session(read_session.as_ref(), log_store.as_ref())?;
 
+        let mut task_parameters = (*self.task_parameters).clone();
+        task_parameters.writer_properties = self
+            .encryption
+            .apply_to_writer_properties(task_parameters.writer_properties);
+        let task_parameters = Arc::new(task_parameters);
+
         let mut stream = match operations {
             OptimizeOperations::Compact(bins) => {
                 let read_context = Arc::new(SessionContext::new_with_state(
@@ -886,7 +908,7 @@ impl MergePlan {
                     self.scan_config.clone(),
                     self.encryption.clone(),
                 );
-                let task_parameters = self.task_parameters.clone();
+                let task_parameters = task_parameters.clone();
 
                 futures::stream::iter(bins)
                     .flat_map(|(_, (partition, bins))| {
@@ -932,7 +954,6 @@ impl MergePlan {
                     read_session.as_ref().clone(),
                     object_store,
                 )?);
-                let task_parameters = self.task_parameters.clone();
                 let scan_factory = SelectedFileScanFactory::new(
                     snapshot,
                     log_store.clone(),
