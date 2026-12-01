@@ -129,7 +129,7 @@ datafusion = [
 ]
 datafusion-ext = ["datafusion"]
 # Parquet Modular Encryption support via a client-supplied EncryptionFactory
-encryption = ["parquet/encryption", "datafusion?/parquet_encryption"]
+encryption = ["datafusion", "parquet/encryption", "datafusion/parquet_encryption"]
 json = ["parquet/json"]
 python = ["arrow/pyarrow"]
 native-tls = ["delta_kernel_default_engine/native-tls"]
@@ -188,7 +188,7 @@ required-features = ["datafusion"]
 [[test]]
 name = "commands_with_encryption"
 path = "tests/commands_with_encryption.rs"
-required-features = ["datafusion", "encryption"]
+required-features = ["encryption"]
 
 [[bench]]
 name = "json_parsing"

@@ -5,7 +5,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use datafusion::execution::parquet_encryption::EncryptionFactory;
 use delta_kernel::expressions::PredicateRef;
 use futures::TryStreamExt;
@@ -172,7 +172,7 @@ impl DeltaTable {
     /// `file_path` passed to the factory is relative to the table root across writes, scans,
     /// deletion vector footer reads, and change data feed reads (or the raw object-store path
     /// for external files outside the table root).
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub fn with_encryption_factory(
         mut self,
         encryption_factory: Arc<dyn EncryptionFactory>,
@@ -188,7 +188,7 @@ impl DeltaTable {
     }
 
     /// Return the configured Parquet [`EncryptionFactory`], if any.
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub fn encryption_factory(&self) -> Option<&Arc<dyn EncryptionFactory>> {
         self.encryption.factory()
     }

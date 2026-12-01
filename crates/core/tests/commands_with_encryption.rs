@@ -1,4 +1,4 @@
-#![cfg(all(feature = "datafusion", feature = "encryption"))]
+#![cfg(feature = "encryption")]
 
 use std::collections::HashMap;
 use std::future::Future;

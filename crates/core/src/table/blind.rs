@@ -120,7 +120,7 @@ impl BlindDeltaTable {
 
     /// Attach a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
     /// used when writing files via [`crate::writer::RecordBatchWriter::for_blind_appends`].
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub fn with_encryption_factory(
         mut self,
         encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
@@ -130,7 +130,7 @@ impl BlindDeltaTable {
     }
 
     /// Return the configured Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory), if any.
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub fn encryption_factory(
         &self,
     ) -> Option<&Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>> {

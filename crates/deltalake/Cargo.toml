@@ -44,7 +44,7 @@ azure = ["deltalake-azure"]
 default = ["rustls"]
 datafusion = ["deltalake-core/datafusion"]
 datafusion-ext = ["datafusion"]
-encryption = ["deltalake-core/encryption"]
+encryption = ["datafusion", "deltalake-core/encryption"]
 gcs = ["deltalake-gcp"]
 glue = ["deltalake-catalog-glue"]
 hdfs = ["deltalake-hdfs"]
@@ -95,7 +95,7 @@ required-features = ["datafusion"]
 
 [[example]]
 name = "basic_operations_encryption"
-required-features = ["datafusion", "encryption"]
+required-features = ["encryption"]
 
 [[example]]
 name = "load_table"

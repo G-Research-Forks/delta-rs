@@ -1,25 +1,25 @@
 //! Internal feature-agnostic wrapper for optional table-level Parquet encryption configuration.
 
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use std::sync::Arc;
 
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use arrow_schema::SchemaRef;
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use datafusion::config::EncryptionFactoryOptions;
 #[cfg(feature = "datafusion")]
 use datafusion::datasource::physical_plan::ParquetSource;
 #[cfg(feature = "datafusion")]
 use datafusion::datasource::physical_plan::parquet::metadata::DFParquetMetadata;
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use datafusion::execution::parquet_encryption::EncryptionFactory;
 #[cfg(feature = "datafusion")]
 use object_store::path::Path;
 #[cfg(feature = "datafusion")]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use parquet::encryption::decrypt::FileDecryptionProperties;
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use parquet::encryption::encrypt::FileEncryptionProperties;
 
 use crate::datafile::DeltaWriterProperties;
@@ -30,22 +30,22 @@ use crate::errors::DeltaResult;
 /// operation builders, and DataFusion read/write paths without scattering feature flags across
 /// call sites.
 ///
-/// Compiles to a zero-sized type unless both `datafusion` and `encryption` features are enabled.
+/// Compiles to a zero-sized type unless the `encryption` feature is enabled.
 #[derive(Clone, Default)]
 pub(crate) struct TableEncryption {
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     factory: Option<Arc<dyn EncryptionFactory>>,
 }
 
 impl std::fmt::Debug for TableEncryption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(all(feature = "datafusion", feature = "encryption"))]
+        #[cfg(feature = "encryption")]
         {
             f.debug_struct("TableEncryption")
                 .field("configured", &self.factory.is_some())
                 .finish()
         }
-        #[cfg(not(all(feature = "datafusion", feature = "encryption")))]
+        #[cfg(not(feature = "encryption"))]
         {
             f.debug_struct("TableEncryption").finish()
         }
@@ -58,14 +58,14 @@ impl TableEncryption {
         Self::default()
     }
 
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub(crate) fn from_factory(factory: Arc<dyn EncryptionFactory>) -> Self {
         Self {
             factory: Some(factory),
         }
     }
 
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub(crate) fn factory(&self) -> Option<&Arc<dyn EncryptionFactory>> {
         self.factory.as_ref()
     }
@@ -87,21 +87,21 @@ impl TableEncryption {
         &self,
         writer_properties: DeltaWriterProperties,
     ) -> DeltaWriterProperties {
-        #[cfg(all(feature = "datafusion", feature = "encryption"))]
+        #[cfg(feature = "encryption")]
         {
             crate::operations::write::encryption::apply_encryption_factory(
                 writer_properties,
                 self.factory.as_ref(),
             )
         }
-        #[cfg(not(all(feature = "datafusion", feature = "encryption")))]
+        #[cfg(not(feature = "encryption"))]
         {
             writer_properties
         }
     }
 }
 
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 fn table_relative_path(file_path: &Path, table_root_prefix: &Path) -> Path {
     file_path
         .prefix_match(table_root_prefix)
@@ -112,14 +112,14 @@ fn table_relative_path(file_path: &Path, table_root_prefix: &Path) -> Path {
 /// Adapts an [`EncryptionFactory`] so object-store paths under `table_root_prefix` are
 /// normalized to table-relative paths, matching the paths passed on the write side.
 /// Paths outside `table_root_prefix` (for example external files) are forwarded unchanged.
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 #[derive(Debug)]
 struct TableRelativeEncryptionFactory {
     inner: Arc<dyn EncryptionFactory>,
     table_root_prefix: Path,
 }
 
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 #[async_trait::async_trait]
 impl EncryptionFactory for TableRelativeEncryptionFactory {
     async fn get_file_encryption_properties(
@@ -239,7 +239,7 @@ impl TableEncryption {
     }
 }
 
-#[cfg(all(test, feature = "datafusion", feature = "encryption"))]
+#[cfg(all(test, feature = "encryption"))]
 mod tests {
     use super::*;
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset, Utc};
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use datafusion::execution::parquet_encryption::EncryptionFactory;
 use object_store::DynObjectStore;
 use tracing::debug;
@@ -166,7 +166,7 @@ impl DeltaTableBuilder {
     /// `file_path` passed to the factory is relative to the table root across writes, scans,
     /// deletion vector footer reads, and change data feed reads (or the raw object-store path
     /// for external files outside the table root).
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub fn with_encryption_factory(
         mut self,
         encryption_factory: Arc<dyn EncryptionFactory>,

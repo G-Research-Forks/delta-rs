@@ -2,7 +2,7 @@
 // https://github.com/delta-io/delta/blob/master/core/src/main/scala/org/apache/spark/sql/delta/commands/CreateDeltaTableCommand.scala
 
 use std::collections::HashMap;
-#[cfg(all(feature = "datafusion", feature = "encryption"))]
+#[cfg(feature = "encryption")]
 use std::sync::Arc;
 
 use delta_kernel::schema::{ColumnMetadataKey, MetadataValue};
@@ -122,7 +122,7 @@ impl CreateBuilder {
 
     /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
     /// attached to the created [`DeltaTable`].
-    #[cfg(all(feature = "datafusion", feature = "encryption"))]
+    #[cfg(feature = "encryption")]
     pub fn with_encryption_factory(
         mut self,
         encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
