@@ -24,7 +24,7 @@ use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskCo
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
-    Distribution, EquivalenceProperties, LexOrdering, Partitioning, PhysicalSortExpr,
+    ConstExpr, Distribution, EquivalenceProperties, LexOrdering, Partitioning, PhysicalSortExpr,
 };
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
@@ -220,6 +220,32 @@ fn derive_output_orderings(
         .collect()
 }
 
+/// Derive the columns of this exec's output that hold a single value, from
+/// those of its input. The input drops such a column from its orderings, so
+/// without it the output would not be known to satisfy an ordering that
+/// starts with it.
+fn derive_output_constants(
+    scan_plan: &KernelScanPlan,
+    input: &Arc<dyn ExecutionPlan>,
+) -> Vec<ConstExpr> {
+    let output_schema = &scan_plan.contract.output_schema;
+    input
+        .properties()
+        .equivalence_properties()
+        .constants()
+        .into_iter()
+        .filter_map(|constant| {
+            let column = constant.expr.downcast_ref::<Column>()?;
+            let logical_name = input_to_logical_column_name(scan_plan, column.name())?;
+            let index = output_schema.index_of(&logical_name).ok()?;
+            Some(ConstExpr::new(
+                Arc::new(Column::new(&logical_name, index)),
+                constant.across_partitions,
+            ))
+        })
+        .collect()
+}
+
 /// Rewrite an ordering over the input's physical columns as one over this
 /// exec's logical output schema, truncating at the first sort column that does
 /// not survive into the output. Returns `None` when nothing survives.
@@ -405,11 +431,15 @@ fn plan_properties(
         orderings.push(assumed.clone());
     }
     orderings.extend(derive_output_orderings(scan_plan, input));
+    let mut eq_properties = EquivalenceProperties::new_with_orderings(
+        Arc::clone(&scan_plan.contract.output_schema),
+        orderings,
+    );
+    // Constants only add knowledge, so if they cannot be added the
+    // properties are still valid without them.
+    let _ = eq_properties.add_constants(derive_output_constants(scan_plan, input));
     Arc::new(PlanProperties::new(
-        EquivalenceProperties::new_with_orderings(
-            Arc::clone(&scan_plan.contract.output_schema),
-            orderings,
-        ),
+        eq_properties,
         input.properties().partitioning.clone(),
         input.properties().emission_type,
         input.properties().boundedness,
