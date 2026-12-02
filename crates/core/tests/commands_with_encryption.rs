@@ -1047,3 +1047,146 @@ async fn test_create_merge_plan_with_encryption() -> DeltaResult<()> {
     );
     Ok(())
 }
+
+/// Encrypted Parquet files with deletion vectors must be readable via both the regular
+/// DataFusion table scan (DV preflight + physical row filtering) and CDF scan, and must fail
+/// when opened without valid decryption keys.
+#[tokio::test]
+async fn test_deletion_vectors_with_encryption() -> DeltaResult<()> {
+    use delta_kernel::actions::deletion_vector_writer::{
+        KernelDeletionVector, StreamingDeletionVectorWriter,
+    };
+    use deltalake_core::kernel::transaction::CommitBuilder;
+    use deltalake_core::kernel::{Action, Add, DeletionVectorDescriptor, StorageType};
+    use deltalake_core::protocol::DeltaOperation;
+
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let factory = mock_kms_factory();
+
+    let table = table_with_crypto(uri, &factory)?
+        .create()
+        .with_columns(vec![StructField::new(
+            "id".to_string(),
+            DataType::Primitive(PrimitiveType::Integer),
+            false,
+        )])
+        .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+        .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+        .await?;
+
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        ArrowDataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(0..6))])?;
+    let table = table.write(vec![batch]).await?;
+
+    // Write a deletion vector marking physical rows 1 and 4 as deleted.
+    let dv_path = temp_dir.path().join("dv.bin");
+    let mut dv_file = fs::File::create(&dv_path)?;
+    let mut dv_writer = StreamingDeletionVectorWriter::new(&mut dv_file);
+    let mut dv = KernelDeletionVector::new();
+    dv.add_deleted_row_indexes([1, 4]);
+    let written = dv_writer.write_deletion_vector(dv)?;
+    dv_writer.finalize()?;
+
+    let file_view = table
+        .snapshot()?
+        .log_data()
+        .into_iter()
+        .next()
+        .expect("expected one active data file");
+    let remove = file_view.remove_action(true);
+    let add_with_dv = Add {
+        path: file_view.path().to_string(),
+        partition_values: HashMap::new(),
+        size: file_view.size(),
+        modification_time: file_view.modification_time(),
+        data_change: true,
+        stats: file_view.stats(),
+        tags: None,
+        deletion_vector: Some(DeletionVectorDescriptor {
+            storage_type: StorageType::AbsolutePath,
+            path_or_inline_dv: Url::from_file_path(&dv_path).unwrap().to_string(),
+            offset: Some(written.offset as i32),
+            size_in_bytes: written.size_in_bytes as i32,
+            cardinality: 2,
+        }),
+        base_row_id: None,
+        default_row_commit_version: None,
+        clustering_provider: None,
+    };
+
+    CommitBuilder::default()
+        .with_actions(vec![Action::Remove(remove), Action::Add(add_with_dv)])
+        .build(
+            Some(table.snapshot()?),
+            table.log_store(),
+            DeltaOperation::Delete { predicate: None },
+        )
+        .await?;
+
+    // Reopen with valid KMS and verify regular scan filters out deleted rows 1 and 4.
+    let mut table = table_with_crypto(uri, &factory)?;
+    table.load().await?;
+    let ctx = SessionContext::new();
+    ctx.register_table("dv_enc", table.table_provider().await?)?;
+    let batches = ctx
+        .sql("SELECT id FROM dv_enc ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_sorted_eq!(
+        [
+            "+----+", "| id |", "+----+", "| 0  |", "| 2  |", "| 3  |", "| 5  |", "+----+",
+        ],
+        &batches
+    );
+
+    // Verify CDF scan on the DV commit (version 2) emits the 2 deleted rows.
+    let cdf_builder = table.scan_cdf().with_starting_version(2);
+    let provider = DeltaCdfTableProvider::try_new(cdf_builder)?;
+    ctx.register_table("dv_enc_cdf", Arc::new(provider))?;
+    let cdf_batches = ctx
+        .sql("SELECT id, _change_type FROM dv_enc_cdf")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_sorted_eq!(
+        [
+            "+----+--------------+",
+            "| id | _change_type |",
+            "+----+--------------+",
+            "| 1  | delete       |",
+            "| 4  | delete       |",
+            "+----+--------------+",
+        ],
+        &cdf_batches
+    );
+
+    // Without valid decryption keys, both regular scan and CDF scan must fail.
+    let mut wrong_kms_table = table_with_crypto(uri, &mock_kms_factory())?;
+    wrong_kms_table.load().await?;
+    let ctx2 = SessionContext::new();
+    ctx2.register_table("dv_wrong", wrong_kms_table.table_provider().await?)?;
+    let wrong_scan: datafusion::error::Result<_> = async {
+        ctx2.sql("SELECT id FROM dv_wrong")
+            .await?
+            .collect()
+            .await
+    }
+    .await;
+    assert!(wrong_scan.is_err());
+
+    let wrong_cdf =
+        DeltaCdfTableProvider::try_new(wrong_kms_table.scan_cdf().with_starting_version(2))?;
+    let wrong_cdf_scan: datafusion::error::Result<_> = async {
+        ctx2.read_table(Arc::new(wrong_cdf))?.collect().await
+    }
+    .await;
+    assert!(wrong_cdf_scan.is_err());
+
+    Ok(())
+}
