@@ -660,11 +660,27 @@ impl DeltaScanExec {
         ) else {
             return Ok(SortOrderPushdownResult::Unsupported);
         };
-        // Push down the sort to the child, rebuilding this exec's input with the re-ordered result
-        Ok(self
-            .input
-            .try_pushdown_sort(&child_order)?
-            .map(|inner| self.with_input_and_pushed_sort(inner, None)))
+        // Push down the sort to the child, rebuilding this exec's input with the re-ordered result.
+        // Only relay `Exact` when the rebuilt exec's own properties satisfy `order`; otherwise
+        // downgrade to `Inexact` so `PushdownSort` keeps the `SortExec` above us.
+        match self.input.try_pushdown_sort(&child_order)? {
+            SortOrderPushdownResult::Exact { inner } => {
+                let rebuilt = self.with_input_and_pushed_sort(inner, None);
+                if rebuilt
+                    .properties()
+                    .equivalence_properties()
+                    .ordering_satisfy(order.iter().cloned())?
+                {
+                    Ok(SortOrderPushdownResult::Exact { inner: rebuilt })
+                } else {
+                    Ok(SortOrderPushdownResult::Inexact { inner: rebuilt })
+                }
+            }
+            SortOrderPushdownResult::Inexact { inner } => Ok(SortOrderPushdownResult::Inexact {
+                inner: self.with_input_and_pushed_sort(inner, None),
+            }),
+            SortOrderPushdownResult::Unsupported => Ok(SortOrderPushdownResult::Unsupported),
+        }
     }
 
     fn has_deletion_vectors(&self) -> bool {

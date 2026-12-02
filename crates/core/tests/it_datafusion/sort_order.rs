@@ -6,12 +6,14 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Date32Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{
-    Array, Date32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, Date32Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::physical_plan::displayable;
 use deltalake_core::DeltaTable;
-use deltalake_core::delta_datafusion::{FileSortColumn, create_session};
+use deltalake_core::delta_datafusion::{
+    DeltaScanConfig, DeltaScanNext, FileSortColumn, create_session,
+};
 use deltalake_core::kernel::{DataType as DeltaDataType, PrimitiveType, StructField, StructType};
 use deltalake_core::protocol::SaveMode;
 use deltalake_test::TestResult;
@@ -3998,5 +4000,101 @@ async fn delta_table_column_equality_filter_on_leading_sort_column_across_byte_r
         }
     }
     assert_eq!(proj_keys, keys);
+    Ok(())
+}
+
+/// Regression test for schema-overridden sort columns (`DeltaScanConfig::with_schema`):
+/// when the scan overrides a declared sort column's output Arrow type so that it
+/// differs from the parquet read schema, `DeltaScanExec` does not carry the input
+/// ordering across the type change (which may not even preserve order, e.g.
+/// `Int32 -> Utf8`). `delegate_pushdown_sort` must not relay the child's `Exact`
+/// when the rebuilt `DeltaScanExec`'s own properties do not satisfy `order`;
+/// otherwise `PushdownSort` removes `SortExec` below `SortPreservingMergeExec`
+/// and fails `SanityCheckPlan` (or returns misordered rows on a single partition).
+#[tokio::test]
+async fn delta_table_overridden_sort_column_type_keeps_sort_across_partitions() -> TestResult<()> {
+    let mut table = DeltaTable::new_in_memory()
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "a".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Integer),
+                false,
+            ),
+            StructField::new(
+                "b".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Long),
+                false,
+            ),
+        ])
+        .await?;
+
+    let write_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+
+    let num_rows: i32 = 200;
+    for range in [0..100, 100..num_rows] {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![
+                Arc::new(Int32Array::from_iter_values(range.clone())),
+                Arc::new(Int64Array::from_iter_values(range.map(i64::from))),
+            ],
+        )?;
+        table = table
+            .write(vec![batch])
+            .with_save_mode(SaveMode::Append)
+            .await?;
+    }
+
+    // Override `a` from Int32 to Int64 via `with_schema`: `output_schema` and
+    // `input.schema()` disagree on `a`'s type, so `DeltaScanExec` does not carry
+    // the ordering across. `delegate_pushdown_sort` must downgrade the child's
+    // `Exact` so `SortExec` stays instead of failing `SanityCheckPlan`.
+    let overridden_schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+    ]));
+    let config = DeltaScanConfig::default()
+        .with_schema(overridden_schema)
+        .with_file_sort_order([FileSortColumn::asc("a")]);
+    let provider = Arc::new(DeltaScanNext::new(
+        table.snapshot()?.snapshot().clone(),
+        config,
+    )?);
+
+    let expected: Vec<i64> = (0..i64::from(num_rows)).collect();
+
+    for target_partitions in [1, 2] {
+        let ctx = create_session().into_inner();
+        table.update_datafusion_session(&ctx.state())?;
+        ctx.sql(&format!(
+            "SET datafusion.execution.target_partitions = {target_partitions}"
+        ))
+        .await?;
+        ctx.register_table("test_table", Arc::clone(&provider) as _)?;
+
+        let plan = ctx
+            .sql("SELECT a, b FROM test_table ORDER BY a")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let rendered = displayable(plan.as_ref()).indent(true).to_string();
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+
+        assert!(
+            rendered.contains("SortExec"),
+            "expected SortExec to remain for target_partitions={target_partitions}:\n{rendered}"
+        );
+
+        let mut actual: Vec<i64> = Vec::new();
+        for batch in &batches {
+            let col = batch.column(0).as_primitive::<Int64Type>().values();
+            actual.extend(col.iter().copied());
+        }
+        assert_eq!(actual, expected);
+    }
     Ok(())
 }
