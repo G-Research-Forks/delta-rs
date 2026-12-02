@@ -33,6 +33,7 @@ use url::Url;
 
 use super::builder::ensure_table_uri;
 use super::config::TablePropertiesExt;
+use super::encryption::TableEncryption;
 use crate::DeltaResult;
 use crate::kernel::{Add, Metadata, Protocol, Snapshot};
 use crate::logstore::{LogStoreRef, ObjectStoreRef, StorageConfig};
@@ -64,6 +65,7 @@ const BLIND_COMMIT_MAX_RETRIES: usize = 15;
 pub struct BlindDeltaTable {
     log_store: LogStoreRef,
     snapshot: Snapshot,
+    pub(crate) encryption: TableEncryption,
 }
 
 impl BlindDeltaTable {
@@ -112,7 +114,32 @@ impl BlindDeltaTable {
         Ok(Self {
             log_store,
             snapshot,
+            encryption: TableEncryption::none(),
         })
+    }
+
+    /// Attach a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used when writing files via [`crate::writer::RecordBatchWriter::for_blind_appends`].
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
+    ) -> Self {
+        self.encryption = TableEncryption::from_factory(encryption_factory, options);
+        self
+    }
+
+    /// Return the configured Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// and its [`EncryptionFactoryOptions`](datafusion::config::EncryptionFactoryOptions), if any.
+    #[cfg(feature = "encryption")]
+    pub fn encryption_factory(
+        &self,
+    ) -> Option<(
+        &Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        &datafusion::config::EncryptionFactoryOptions,
+    )> {
+        self.encryption.factory()
     }
 
     /// Get a reference to the underlying log store.

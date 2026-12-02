@@ -79,11 +79,14 @@ impl JsonWriter {
         partition_columns: Vec<String>,
     ) -> Result<Self, DeltaTableError> {
         let (num_indexed_cols, stats_columns) = Self::read_stats_config(table)?;
+        let props = table.encryption.apply_to_writer_properties(
+            DeltaWriterProperties::default()
+                .with_stats_config(WriterStatsConfig::new(num_indexed_cols, stats_columns)),
+        );
         let factory = SinkFactory {
             storage: table.object_store(),
             partition_columns,
-            props: DeltaWriterProperties::default()
-                .with_stats_config(WriterStatsConfig::new(num_indexed_cols, stats_columns)),
+            props,
         };
         Ok(Self {
             window: WriteWindow::new(factory, schema),

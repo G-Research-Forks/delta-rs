@@ -5,6 +5,8 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+#[cfg(feature = "encryption")]
+use datafusion::execution::parquet_encryption::EncryptionFactory;
 use delta_kernel::expressions::PredicateRef;
 use futures::TryStreamExt;
 use futures::future::ready;
@@ -15,6 +17,7 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
+use self::encryption::TableEncryption;
 use self::state::DeltaTableState;
 use crate::kernel::{CommitInfo, DataCheck, LogicalFileView, Snapshot, Version};
 use crate::logstore::{LogStoreConfig, LogStoreRef, ObjectStoreRef};
@@ -24,6 +27,7 @@ use crate::{DeltaResult, DeltaTableBuilder, DeltaTableError};
 mod blind;
 pub mod builder;
 pub mod config;
+pub(crate) mod encryption;
 pub mod state;
 
 mod columns;
@@ -45,6 +49,8 @@ pub struct DeltaTable {
     pub state: Option<DeltaTableState>,
     /// log store
     pub(crate) log_store: LogStoreRef,
+    /// Optional client-supplied Parquet encryption configuration applied to reads and writes.
+    pub(crate) encryption: TableEncryption,
 }
 
 impl Serialize for DeltaTable {
@@ -104,7 +110,11 @@ impl<'de> Deserialize<'de> for DeltaTable {
                 )
                 .map_err(|_| A::Error::custom("Failed deserializing LogStore"))?;
 
-                let table = DeltaTable { state, log_store };
+                let table = DeltaTable {
+                    state,
+                    log_store,
+                    encryption: TableEncryption::none(),
+                };
                 Ok(table)
             }
         }
@@ -122,6 +132,7 @@ impl DeltaTable {
         Self {
             state: None,
             log_store,
+            encryption: TableEncryption::none(),
         }
     }
 
@@ -144,11 +155,49 @@ impl DeltaTable {
     ///
     /// NOTE: This is for advanced users. If you don't know why you need to use this method,
     /// please call one of the `open_table` helper methods instead.
-    pub(crate) fn new_with_state(log_store: LogStoreRef, state: DeltaTableState) -> Self {
+    pub(crate) fn new_with_state(
+        log_store: LogStoreRef,
+        state: DeltaTableState,
+        encryption: TableEncryption,
+    ) -> Self {
         Self {
             state: Some(state),
             log_store,
+            encryption,
         }
+    }
+
+    /// Attach a Parquet [`EncryptionFactory`] used for reads and writes on this table.
+    ///
+    /// `file_path` passed to the factory is relative to the table root across writes, scans,
+    /// deletion vector footer reads, and change data feed reads (or the raw object-store path
+    /// for external files outside the table root).
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
+    ) -> Self {
+        self.encryption = TableEncryption::from_factory(encryption_factory, options);
+        self
+    }
+
+    /// Attach a [`TableEncryption`] configuration to this table.
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
+    }
+
+    /// Return the configured Parquet [`EncryptionFactory`] and its
+    /// [`EncryptionFactoryOptions`](datafusion::config::EncryptionFactoryOptions), if any.
+    #[cfg(feature = "encryption")]
+    pub fn encryption_factory(
+        &self,
+    ) -> Option<(
+        &Arc<dyn EncryptionFactory>,
+        &datafusion::config::EncryptionFactoryOptions,
+    )> {
+        self.encryption.factory()
     }
 
     /// get a shared reference to the delta object store

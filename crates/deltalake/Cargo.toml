@@ -44,6 +44,7 @@ azure = ["deltalake-azure"]
 default = ["rustls"]
 datafusion = ["deltalake-core/datafusion"]
 datafusion-ext = ["datafusion"]
+encryption = ["datafusion", "deltalake-core/encryption"]
 gcs = ["deltalake-gcp"]
 glue = ["deltalake-catalog-glue"]
 hdfs = ["deltalake-hdfs"]
@@ -81,14 +82,20 @@ native-tls = ["deltalake-core/native-tls"]
 rustls = ["deltalake-core/rustls"]
 
 [dev-dependencies]
+async-trait = { workspace = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 chrono = { workspace = true, default-features = false, features = ["clock"] }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [[example]]
 name = "basic_operations"
 required-features = ["datafusion"]
+
+[[example]]
+name = "basic_operations_encryption"
+required-features = ["encryption"]
 
 [[example]]
 name = "load_table"

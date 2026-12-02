@@ -39,6 +39,8 @@ pub struct DeltaDataSink {
     schema: SchemaRef,
     /// Metrics for monitoring throughput
     metrics: ExecutionPlanMetricsSet,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 /// A [`DataSink`] implementation for writing to Delta Lake.
@@ -56,7 +58,16 @@ impl DeltaDataSink {
             snapshot,
             save_mode,
             metrics: ExecutionPlanMetricsSet::new(),
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Create a streaming transformed version of the input that converts dictionary columns
@@ -141,8 +152,10 @@ impl DeltaDataSink {
         };
         let column_mapping =
             ColumnMappingState::from_table_config(self.snapshot.table_configuration());
-        let props = DeltaWriterProperties::default()
-            .apply_table_defaults(self.snapshot.table_configuration());
+        let props = self.encryption.apply_to_writer_properties(
+            DeltaWriterProperties::default()
+                .apply_table_defaults(self.snapshot.table_configuration()),
+        );
         let (stream, table_schema, physical_partition_columns, random_prefix_length) =
             match &column_mapping {
                 None => (

@@ -144,6 +144,7 @@ impl RecordBatchWriter {
             partition_columns,
             &configuration,
             writer_properties,
+            &table.encryption,
         ))
     }
 
@@ -172,6 +173,7 @@ impl RecordBatchWriter {
             partition_columns,
             &configuration,
             writer_properties,
+            &table.encryption,
         ))
     }
 
@@ -188,6 +190,7 @@ impl RecordBatchWriter {
             partition_columns.unwrap_or_default(),
             &configuration,
             writer_properties,
+            &delta_table.encryption,
         )
     }
 
@@ -200,6 +203,7 @@ impl RecordBatchWriter {
         partition_columns: Vec<String>,
         configuration: &HashMap<String, String>,
         writer_properties: WriterProperties,
+        encryption: &crate::table::encryption::TableEncryption,
     ) -> Self {
         let num_indexed_cols = configuration
             .get("delta.dataSkippingNumIndexedCols")
@@ -215,12 +219,15 @@ impl RecordBatchWriter {
             .get("delta.dataSkippingStatsColumns")
             .map(|v| v.split(',').map(|s| s.to_string()).collect());
 
+        let props = encryption.apply_to_writer_properties(
+            DeltaWriterProperties::default()
+                .with_parquet_properties(writer_properties)
+                .with_stats_config(WriterStatsConfig::new(num_indexed_cols, stats_columns)),
+        );
         let factory = SinkFactory {
             storage,
             partition_columns,
-            props: DeltaWriterProperties::default()
-                .with_parquet_properties(writer_properties)
-                .with_stats_config(WriterStatsConfig::new(num_indexed_cols, stats_columns)),
+            props,
         };
         Self {
             window: WriteWindow::new(factory, arrow_schema_ref),

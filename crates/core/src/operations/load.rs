@@ -11,6 +11,7 @@ use crate::errors::DeltaResult;
 use crate::kernel::transaction::PROTOCOL;
 use crate::kernel::{EagerSnapshot, resolve_snapshot};
 use crate::logstore::{LogStoreExt, LogStoreRef};
+use crate::table::encryption::TableEncryption;
 use crate::table::state::DeltaTableState;
 
 #[derive(Clone)]
@@ -23,6 +24,7 @@ pub struct LoadBuilder {
     columns: Option<Vec<String>>,
     /// Datafusion session state relevant for executing the input plan
     session: Option<Arc<dyn Session>>,
+    encryption: TableEncryption,
 }
 
 impl std::fmt::Debug for LoadBuilder {
@@ -42,6 +44,7 @@ impl LoadBuilder {
             log_store,
             columns: None,
             session: None,
+            encryption: TableEncryption::none(),
         }
     }
 
@@ -54,6 +57,23 @@ impl LoadBuilder {
     /// The Datafusion session state to use
     pub fn with_session_state(mut self, session: Arc<dyn Session>) -> Self {
         self.session = Some(session);
+        self
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt files read by this load operation.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
+    ) -> Self {
+        self.encryption = TableEncryption::from_factory(encryption_factory, options);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
         self
     }
 }
@@ -89,7 +109,11 @@ impl std::future::IntoFuture for LoadBuilder {
                 session
             };
 
-            let table = DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot));
+            let table = DeltaTable::new_with_state(
+                this.log_store,
+                DeltaTableState::new(snapshot),
+                this.encryption,
+            );
             let provider = table.table_provider().await?;
             let stream = crate::datafile::datafusion_ext::coalesce_provider_scan(
                 &provider,

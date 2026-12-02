@@ -17,6 +17,7 @@ use crate::kernel::{
 use crate::logstore::LogStoreRef;
 use crate::operations::commit_actions_in_scope;
 use crate::protocol::DeltaOperation;
+use crate::table::encryption::TableEncryption;
 use crate::{DeltaResult, DeltaTableError};
 
 /// Drop the `NOT NULL` constraint on a top-level column, making it nullable.
@@ -29,6 +30,8 @@ pub struct DropColumnNotNullBuilder {
     log_store: LogStoreRef,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 impl DropColumnNotNullBuilder {
@@ -39,7 +42,13 @@ impl DropColumnNotNullBuilder {
             snapshot,
             log_store,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Specify the column whose `NOT NULL` constraint should be dropped
@@ -137,6 +146,7 @@ impl std::future::IntoFuture for DropColumnNotNullBuilder {
                 this.commit_properties,
                 actions,
                 operation,
+                this.encryption,
             )
             .await
         })

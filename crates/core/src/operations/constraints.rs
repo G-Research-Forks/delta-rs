@@ -21,6 +21,7 @@ use crate::logstore::LogStoreRef;
 use crate::logstore::with_operation;
 use crate::protocol::DeltaOperation;
 use crate::table::Constraint;
+use crate::table::encryption::TableEncryption;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 use std::collections::HashMap;
 
@@ -36,6 +37,8 @@ pub struct ConstraintBuilder {
     session: Option<Arc<dyn Session>>,
     /// Additional information to add to the commit
     commit_properties: CommitProperties,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: TableEncryption,
 }
 
 impl ConstraintBuilder {
@@ -47,7 +50,25 @@ impl ConstraintBuilder {
             log_store,
             session: None,
             commit_properties: CommitProperties::default(),
+            encryption: TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt existing table files while validating constraints.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
+    ) -> Self {
+        self.encryption = TableEncryption::from_factory(encryption_factory, options);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Specify the constraint to be added
@@ -104,6 +125,7 @@ impl std::future::IntoFuture for ConstraintBuilder {
                 ));
             }
 
+            let returned_encryption = this.encryption.clone();
             let parent = this.log_store.clone();
             let state = with_operation(&parent, |log_store| async move {
                 let mut metadata = snapshot.metadata().clone();
@@ -135,6 +157,7 @@ impl std::future::IntoFuture for ConstraintBuilder {
 
                 let proivider = DeltaScanNext::builder()
                     .with_snapshot(snapshot.snapshot().clone())
+                    .with_table_encryption(this.encryption.clone())
                     .await?;
                 let schema = proivider.schema().to_dfschema()?;
 
@@ -241,7 +264,11 @@ impl std::future::IntoFuture for ConstraintBuilder {
             })
             .await?;
 
-            Ok(DeltaTable::new_with_state(parent, state))
+            Ok(DeltaTable::new_with_state(
+                parent,
+                state,
+                returned_encryption,
+            ))
         })
     }
 }

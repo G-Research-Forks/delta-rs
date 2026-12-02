@@ -6,7 +6,7 @@
 
 .DEFAULT_GOAL := help
 DAT_VERSION := 0.0.8
-DEFAULT_FEATURES := "integration_test,azure,datafusion,s3,gcs,glue,hdfs"
+DEFAULT_FEATURES := "integration_test,azure,datafusion,s3,gcs,glue,hdfs,encryption"
 
 ## begin dat related
 ####################

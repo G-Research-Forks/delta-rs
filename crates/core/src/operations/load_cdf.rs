@@ -72,6 +72,7 @@ pub struct CdfLoadBuilder {
     /// separate `FilterExec` wrapped around the resulting plan.
     filter: Option<Expr>,
     parquet_metadata_cache: Arc<CachedParquetFileReaderFactory>,
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 impl std::fmt::Debug for CdfLoadBuilder {
@@ -105,7 +106,29 @@ impl CdfLoadBuilder {
             allow_out_of_range: false,
             filter: None,
             parquet_metadata_cache,
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt data and change-data files read by this CDF scan.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
+    ) -> Self {
+        self.encryption =
+            crate::table::encryption::TableEncryption::from_factory(encryption_factory, options);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Version to start at (version 0 if not provided)
@@ -494,6 +517,7 @@ impl CdfLoadBuilder {
         table_partition_cols: &[String],
         action_type: Option<ScalarValue>,
         metrics: &ExecutionPlanMetricsSet,
+        encryption: &crate::table::encryption::TableEncryption,
     ) -> DeltaResult<ScalarPartitionMap> {
         let mut file_groups: ScalarPartitionMap = HashMap::new();
 
@@ -518,6 +542,7 @@ impl CdfLoadBuilder {
                     self.log_store.table_root_url(),
                     Arc::clone(&self.parquet_metadata_cache),
                     metrics,
+                    encryption,
                 )
                 .await?
                 {
@@ -632,7 +657,14 @@ impl CdfLoadBuilder {
         let metrics = metrics.unwrap_or_default();
 
         let cdc_file_groups = self
-            .create_file_groups(schema.clone(), cdc, partition_values, None, &metrics)
+            .create_file_groups(
+                schema.clone(),
+                cdc,
+                partition_values,
+                None,
+                &metrics,
+                &self.encryption,
+            )
             .await?;
 
         let mut add_file_groups = self
@@ -642,6 +674,7 @@ impl CdfLoadBuilder {
                 partition_values,
                 Self::get_add_action_type(),
                 &metrics,
+                &self.encryption,
             )
             .await?;
 
@@ -652,6 +685,7 @@ impl CdfLoadBuilder {
                 partition_values,
                 Self::get_remove_action_type(),
                 &metrics,
+                &self.encryption,
             )
             .await?;
 
@@ -665,8 +699,13 @@ impl CdfLoadBuilder {
             self.log_store.table_root_url(),
             Arc::clone(&self.parquet_metadata_cache),
             &metrics,
+            &self.encryption,
         )
         .await?;
+
+        cdc_source = self.encryption.apply_to_parquet_source(cdc_source);
+        add_source = self.encryption.apply_to_parquet_source(add_source);
+        remove_source = self.encryption.apply_to_parquet_source(remove_source);
 
         if let Some(filters) = filters {
             cdc_source = cdc_source.with_predicate(Arc::clone(filters));
@@ -1761,6 +1800,7 @@ pub(crate) mod tests {
         let table = DeltaTable {
             state: table.state,
             log_store: log_store.clone(),
+            encryption: table.encryption,
         };
 
         let session =

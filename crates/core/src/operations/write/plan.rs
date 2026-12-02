@@ -29,7 +29,8 @@ use super::{SchemaMode, WriteError};
 use crate::datafile::DeltaWriterProperties;
 use crate::delta_datafusion::logical::{LogicalPlanBuilderExt as _, MetricObserver};
 use crate::delta_datafusion::{
-    DataFusionMixins, Expression, analyze_predicate_for_find_files, scan_files_where_matches,
+    DataFusionMixins, Expression, analyze_predicate_for_find_files,
+    scan_files_where_matches_with_encryption,
 };
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::kernel::schema::cast::{merge_arrow_schema, normalize_for_delta};
@@ -429,6 +430,7 @@ pub(super) async fn plan_overwrite_rewrite(
     mode: SaveMode,
     prepared_write: &PreparedWrite,
     write_id: Uuid,
+    encryption: &crate::table::encryption::TableEncryption,
 ) -> DeltaResult<MatchedFilesRewritePlan> {
     let Some(eager_snapshot) = snapshot else {
         return Ok(MatchedFilesRewritePlan::passthrough(
@@ -460,8 +462,14 @@ pub(super) async fn plan_overwrite_rewrite(
                 dropped_pruning_term_count: analysis.dropped_pruning_term_count,
             };
 
-            let Some(files_scan) =
-                scan_files_where_matches(session, snapshot, log_store.clone(), predicate).await?
+            let Some(files_scan) = scan_files_where_matches_with_encryption(
+                session,
+                snapshot,
+                log_store.clone(),
+                predicate,
+                encryption,
+            )
+            .await?
             else {
                 return Ok(MatchedFilesRewritePlan {
                     kind: RewriteKind::NoMatch,
@@ -976,6 +984,7 @@ mod tests {
             SaveMode::Overwrite,
             &prepared_without_snapshot,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await
         .unwrap();
@@ -1011,6 +1020,7 @@ mod tests {
             SaveMode::Append,
             &prepared_append,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await
         .unwrap();
@@ -1049,6 +1059,7 @@ mod tests {
             SaveMode::Overwrite,
             &prepared,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await;
     }
@@ -1094,6 +1105,7 @@ mod tests {
             SaveMode::Overwrite,
             &prepared,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await
         .unwrap();
@@ -1149,6 +1161,7 @@ mod tests {
             SaveMode::Overwrite,
             &prepared,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await
         .unwrap();
@@ -1214,6 +1227,7 @@ mod tests {
             SaveMode::Overwrite,
             &prepared,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await
         .unwrap();
@@ -1275,6 +1289,7 @@ mod tests {
             SaveMode::Overwrite,
             &prepared,
             Uuid::new_v4(),
+            &crate::table::encryption::TableEncryption::none(),
         )
         .await
         .unwrap();

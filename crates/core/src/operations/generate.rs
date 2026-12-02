@@ -82,6 +82,7 @@ use crate::kernel::{EagerSnapshot, resolve_snapshot};
 use crate::logstore::LogStoreRef;
 use crate::logstore::object_store::PutPayload;
 use crate::logstore::with_operation;
+use crate::table::encryption::TableEncryption;
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError};
 
@@ -91,6 +92,7 @@ pub struct GenerateBuilder {
     /// A snapshot of the table state to be generated
     snapshot: Option<EagerSnapshot>,
     log_store: LogStoreRef,
+    encryption: TableEncryption,
 }
 
 impl GenerateBuilder {
@@ -101,7 +103,13 @@ impl GenerateBuilder {
         Self {
             snapshot,
             log_store,
+            encryption: TableEncryption::none(),
         }
+    }
+
+    pub(crate) fn with_table_encryption(mut self, encryption: TableEncryption) -> Self {
+        self.encryption = encryption;
+        self
     }
 }
 
@@ -164,6 +172,7 @@ impl std::future::IntoFuture for GenerateBuilder {
             Ok(DeltaTable::new_with_state(
                 parent,
                 DeltaTableState::new(snapshot.clone()),
+                this.encryption,
             ))
         })
     }

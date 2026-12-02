@@ -4,6 +4,7 @@ use std::sync::Arc;
 use crate::DeltaResult;
 use crate::delta_datafusion::cdf::{CHANGE_TYPE_COL, CdcDataSpec, FileAction, ResolvedPair};
 use crate::delta_datafusion::{get_null_of_arrow_type, to_correct_scalar_value};
+use crate::table::encryption::TableEncryption;
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use chrono::{TimeZone, Utc};
@@ -116,6 +117,7 @@ pub async fn extend_groups_with_pairs(
     table_root: Url,
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
+    encryption: &TableEncryption,
 ) -> DeltaResult<()> {
     for mut pair in pairs {
         let (deletes, inserts) = resolve_dv_pair(
@@ -138,6 +140,7 @@ pub async fn extend_groups_with_pairs(
             &table_partition_values,
             Arc::clone(&cache),
             metrics,
+            encryption,
         )
         .await?;
         push_pair_selection(
@@ -148,12 +151,14 @@ pub async fn extend_groups_with_pairs(
             &table_partition_values,
             Arc::clone(&cache),
             metrics,
+            encryption,
         )
         .await?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push_pair_selection(
     selection: roaring::RoaringTreemap,
     change_type: &str,
@@ -162,6 +167,7 @@ async fn push_pair_selection(
     table_partition_values: &[ScalarValue],
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
+    encryption: &TableEncryption,
 ) -> DeltaResult<()> {
     if selection.is_empty() {
         return Ok(());
@@ -173,6 +179,7 @@ async fn push_pair_selection(
         pair.add.size as u64,
         Arc::clone(&cache),
         metrics,
+        encryption,
     )
     .await?;
 
@@ -372,8 +379,14 @@ async fn read_parquet_metadata(
     metrics: &ExecutionPlanMetricsSet,
     file_path: Path,
     file_size: u64,
+    encryption: &TableEncryption,
 ) -> DeltaResult<Arc<ParquetMetaData>> {
-    let arrow_reader = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
+    let arrow_reader = encryption
+        .reader_options(
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional),
+            &file_path,
+        )
+        .await?;
     Ok(cache
         .create_reader(0, partitioned_file(file_path, file_size), None, metrics)?
         .get_metadata(Some(&arrow_reader))
@@ -432,9 +445,11 @@ async fn access_plan_for_selection(
     file_size: u64,
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
+    encryption: &TableEncryption,
 ) -> DeltaResult<ParquetAccessPlan> {
     let file_path = Path::parse(file_path_str)?;
-    let parquet_metadata = read_parquet_metadata(cache, metrics, file_path, file_size).await?;
+    let parquet_metadata =
+        read_parquet_metadata(cache, metrics, file_path, file_size, encryption).await?;
     Ok(access_plan_from_treemap(
         &selection,
         &parquet_metadata,
@@ -452,6 +467,7 @@ pub async fn create_file_scan_plan<F: FileAction>(
     table_root_url: Url,
     cache: Arc<CachedParquetFileReaderFactory>,
     metrics: &ExecutionPlanMetricsSet,
+    encryption: &TableEncryption,
 ) -> DeltaResult<Option<ParquetAccessPlan>> {
     if let Some(dv) = file_action.deletion_vector() {
         let tree_map = read_dv_treemap(Some(dv), &engine, &table_root_url)?;
@@ -463,6 +479,7 @@ pub async fn create_file_scan_plan<F: FileAction>(
                 file_action.size()? as u64,
                 cache,
                 metrics,
+                encryption,
             )
             .await?,
         ));

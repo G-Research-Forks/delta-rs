@@ -46,7 +46,8 @@ use super::write::execution::{write_execution_plan, write_execution_plan_cdc};
 use crate::datafile::DeltaWriterProperties;
 use crate::datafile::writer::ArrowWriterOptions;
 use crate::delta_datafusion::{
-    DeltaScanConfig, Expression, scan_files_where_matches, update_datafusion_session,
+    DeltaScanConfig, Expression, scan_files_where_matches_with_encryption,
+    update_datafusion_session,
 };
 use crate::kernel::resolve_snapshot;
 use crate::logstore::LogStoreRef;
@@ -100,6 +101,8 @@ pub struct UpdateBuilder {
     /// safe_cast determines how data types that do not match the underlying table are handled
     /// By default an error is returned
     safe_cast: bool,
+    /// Optional client-supplied Parquet encryption configuration
+    encryption: crate::table::encryption::TableEncryption,
 }
 
 #[derive(Default, Serialize, Debug)]
@@ -132,7 +135,29 @@ impl UpdateBuilder {
             writer_properties: DeltaWriterProperties::default(),
             commit_properties: CommitProperties::default(),
             safe_cast: false,
+            encryption: crate::table::encryption::TableEncryption::none(),
         }
+    }
+
+    /// Set a Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// used to decrypt matched files and encrypt rewritten files.
+    #[cfg(feature = "encryption")]
+    pub fn with_encryption_factory(
+        mut self,
+        encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
+    ) -> Self {
+        self.encryption =
+            crate::table::encryption::TableEncryption::from_factory(encryption_factory, options);
+        self
+    }
+
+    pub(crate) fn with_table_encryption(
+        mut self,
+        encryption: crate::table::encryption::TableEncryption,
+    ) -> Self {
+        self.encryption = encryption;
+        self
     }
 
     /// Which records to update
@@ -282,6 +307,7 @@ async fn execute(
     session: &dyn Session,
     writer_properties: DeltaWriterProperties,
     safe_cast: bool,
+    encryption: &crate::table::encryption::TableEncryption,
 ) -> DeltaResult<(Vec<Action>, UpdateMetrics)> {
     let eager_snapshot = snapshot;
     let snapshot = eager_snapshot.snapshot();
@@ -313,8 +339,14 @@ async fn execute(
 
     let scan_start = Instant::now();
 
-    let maybe_scan_plan =
-        scan_files_where_matches(session, snapshot, log_store.clone(), predicate).await?;
+    let maybe_scan_plan = scan_files_where_matches_with_encryption(
+        session,
+        snapshot,
+        log_store.clone(),
+        predicate,
+        encryption,
+    )
+    .await?;
     metrics.scan_time_ms = Instant::now().duration_since(scan_start).as_millis() as u64;
 
     let Some(files_scan) = maybe_scan_plan else {
@@ -476,11 +508,17 @@ impl std::future::IntoFuture for UpdateBuilder {
             state.ensure_log_store_registered(this.log_store.as_ref())?;
 
             if this.updates.is_empty() {
-                return Ok((
-                    DeltaTable::new_with_state(this.log_store, DeltaTableState::new(snapshot)),
-                    UpdateMetrics::default(),
-                ));
+                let table = DeltaTable::new_with_state(
+                    this.log_store,
+                    DeltaTableState::new(snapshot),
+                    this.encryption,
+                );
+                return Ok((table, UpdateMetrics::default()));
             }
+
+            let encryption = this.encryption;
+            let op_encryption = encryption.clone();
+            let writer_properties = encryption.apply_to_writer_properties(this.writer_properties);
 
             let parent = this.log_store.clone();
             let (state, metrics) = with_operation(&parent, |log_store| async move {
@@ -506,8 +544,9 @@ impl std::future::IntoFuture for UpdateBuilder {
                     log_store.clone(),
                     &snapshot,
                     &state,
-                    this.writer_properties,
+                    writer_properties,
                     this.safe_cast,
+                    &op_encryption,
                 )
                 .await?;
 
@@ -534,7 +573,10 @@ impl std::future::IntoFuture for UpdateBuilder {
             })
             .await?;
 
-            Ok((DeltaTable::new_with_state(parent, state), metrics))
+            Ok((
+                DeltaTable::new_with_state(parent, state, encryption),
+                metrics,
+            ))
         })
     }
 }
