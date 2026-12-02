@@ -188,9 +188,15 @@ impl DeltaTable {
         self
     }
 
-    /// Return the configured Parquet [`EncryptionFactory`], if any.
+    /// Return the configured Parquet [`EncryptionFactory`] and its
+    /// [`EncryptionFactoryOptions`](datafusion::config::EncryptionFactoryOptions), if any.
     #[cfg(feature = "encryption")]
-    pub fn encryption_factory(&self) -> Option<&Arc<dyn EncryptionFactory>> {
+    pub fn encryption_factory(
+        &self,
+    ) -> Option<(
+        &Arc<dyn EncryptionFactory>,
+        &datafusion::config::EncryptionFactoryOptions,
+    )> {
         self.encryption.factory()
     }
 

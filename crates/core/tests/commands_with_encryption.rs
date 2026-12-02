@@ -1326,9 +1326,24 @@ async fn test_encryption_factory_options_forwarded() -> DeltaResult<()> {
         )
         .await?;
 
+    // Reopen by forwarding `(factory, options)` from `table.encryption_factory()`, verifying
+    // both `DeltaTable` and `BlindDeltaTable` accessors expose the configured options.
+    let (accessor_factory, accessor_options) = table
+        .encryption_factory()
+        .expect("expected encryption factory and options on table");
+    assert_eq!(accessor_options, &options);
+
+    let blind = BlindDeltaTable::try_new(uri)
+        .await?
+        .with_encryption_factory(Arc::clone(accessor_factory), Some(accessor_options.clone()));
+    assert_eq!(
+        blind.encryption_factory().map(|(_, opts)| opts),
+        Some(&options)
+    );
+
     // Regular scan + DV preflight with matching options must succeed.
     let mut reopened = DeltaTableBuilder::from_url(url.clone())?
-        .with_encryption_factory(Arc::clone(&factory), Some(options.clone()))
+        .with_encryption_factory(Arc::clone(accessor_factory), Some(accessor_options.clone()))
         .build()?;
     reopened.load().await?;
     let ctx = SessionContext::new();

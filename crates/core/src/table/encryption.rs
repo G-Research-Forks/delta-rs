@@ -73,8 +73,12 @@ impl TableEncryption {
     }
 
     #[cfg(feature = "encryption")]
-    pub(crate) fn factory(&self) -> Option<&Arc<dyn EncryptionFactory>> {
-        self.factory.as_ref()
+    pub(crate) fn factory(
+        &self,
+    ) -> Option<(&Arc<dyn EncryptionFactory>, &EncryptionFactoryOptions)> {
+        self.factory
+            .as_ref()
+            .map(|factory| (factory, &self.options))
     }
 
     #[cfg(feature = "datafusion")]

@@ -130,11 +130,15 @@ impl BlindDeltaTable {
         self
     }
 
-    /// Return the configured Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory), if any.
+    /// Return the configured Parquet [`EncryptionFactory`](datafusion::execution::parquet_encryption::EncryptionFactory)
+    /// and its [`EncryptionFactoryOptions`](datafusion::config::EncryptionFactoryOptions), if any.
     #[cfg(feature = "encryption")]
     pub fn encryption_factory(
         &self,
-    ) -> Option<&Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>> {
+    ) -> Option<(
+        &Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        &datafusion::config::EncryptionFactoryOptions,
+    )> {
         self.encryption.factory()
     }
 
