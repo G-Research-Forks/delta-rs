@@ -131,7 +131,7 @@ fn table_with_crypto(
 ) -> Result<DeltaTable, DeltaTableError> {
     let url = Url::parse(&format!("file://{uri}")).unwrap();
     DeltaTableBuilder::from_url(url)?
-        .with_encryption_factory(Arc::clone(encryption_factory))
+        .with_encryption_factory(Arc::clone(encryption_factory), None)
         .build()
 }
 

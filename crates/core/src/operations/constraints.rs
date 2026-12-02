@@ -60,8 +60,9 @@ impl ConstraintBuilder {
     pub fn with_encryption_factory(
         mut self,
         encryption_factory: Arc<dyn datafusion::execution::parquet_encryption::EncryptionFactory>,
+        options: Option<datafusion::config::EncryptionFactoryOptions>,
     ) -> Self {
-        self.encryption = TableEncryption::from_factory(encryption_factory);
+        self.encryption = TableEncryption::from_factory(encryption_factory, options);
         self
     }
 

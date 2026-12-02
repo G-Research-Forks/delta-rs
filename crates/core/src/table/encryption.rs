@@ -35,6 +35,8 @@ use crate::errors::DeltaResult;
 pub(crate) struct TableEncryption {
     #[cfg(feature = "encryption")]
     factory: Option<Arc<dyn EncryptionFactory>>,
+    #[cfg(feature = "encryption")]
+    options: EncryptionFactoryOptions,
 }
 
 impl std::fmt::Debug for TableEncryption {
@@ -43,6 +45,7 @@ impl std::fmt::Debug for TableEncryption {
         {
             f.debug_struct("TableEncryption")
                 .field("configured", &self.factory.is_some())
+                .field("has_options", &!self.options.options.is_empty())
                 .finish()
         }
         #[cfg(not(feature = "encryption"))]
@@ -59,9 +62,13 @@ impl TableEncryption {
     }
 
     #[cfg(feature = "encryption")]
-    pub(crate) fn from_factory(factory: Arc<dyn EncryptionFactory>) -> Self {
+    pub(crate) fn from_factory(
+        factory: Arc<dyn EncryptionFactory>,
+        options: Option<EncryptionFactoryOptions>,
+    ) -> Self {
         Self {
             factory: Some(factory),
+            options: options.unwrap_or_default(),
         }
     }
 
@@ -92,6 +99,7 @@ impl TableEncryption {
             crate::operations::write::encryption::apply_encryption_factory(
                 writer_properties,
                 self.factory.as_ref(),
+                Some(self.options.clone()),
             )
         }
         #[cfg(not(feature = "encryption"))]
@@ -159,6 +167,7 @@ impl TableEncryption {
                         inner: Arc::clone(factory),
                         table_root_prefix: prefix.clone(),
                     })),
+                    options: self.options.clone(),
                 },
                 _ => self.clone(),
             }
@@ -170,12 +179,19 @@ impl TableEncryption {
         }
     }
 
-    /// Attach the encryption factory to `source` so DataFusion decrypts the files it reads.
+    /// Attach the encryption factory and options to `source` so DataFusion decrypts the files it
+    /// reads.
     pub(crate) fn apply_to_parquet_source(&self, source: ParquetSource) -> ParquetSource {
         #[cfg(feature = "encryption")]
         {
             match &self.factory {
-                Some(factory) => source.with_encryption_factory(Arc::clone(factory)),
+                Some(factory) => {
+                    let mut pq_options = source.table_parquet_options().clone();
+                    pq_options.crypto.factory_options = self.options.clone();
+                    source
+                        .with_table_parquet_options(pq_options)
+                        .with_encryption_factory(Arc::clone(factory))
+                }
                 None => source,
             }
         }
@@ -194,7 +210,7 @@ impl TableEncryption {
             return Ok(None);
         };
         Ok(factory
-            .get_file_decryption_properties(&EncryptionFactoryOptions::default(), file_path)
+            .get_file_decryption_properties(&self.options, file_path)
             .await?)
     }
 

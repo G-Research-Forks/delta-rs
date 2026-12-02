@@ -178,7 +178,7 @@ fn table_with_crypto(
 ) -> Result<DeltaTable, DeltaTableError> {
     let url = Url::parse(&format!("file://{uri}")).unwrap();
     DeltaTableBuilder::from_url(url)?
-        .with_encryption_factory(Arc::clone(encryption_factory))
+        .with_encryption_factory(Arc::clone(encryption_factory), None)
         .build()
 }
 
@@ -919,7 +919,7 @@ async fn test_blind_delta_table_with_encryption() -> DeltaResult<()> {
 
     let mut blind = BlindDeltaTable::try_new(uri)
         .await?
-        .with_encryption_factory(Arc::clone(&factory));
+        .with_encryption_factory(Arc::clone(&factory), None);
     assert!(blind.encryption_factory().is_some());
 
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -1031,7 +1031,7 @@ async fn test_create_merge_plan_with_encryption() -> DeltaResult<()> {
         session,
     )
     .await?
-    .with_encryption_factory(Arc::clone(&factory));
+    .with_encryption_factory(Arc::clone(&factory), None);
 
     let metrics = plan
         .execute(log_store, &snapshot, 1, None, CommitProperties::default())
@@ -1171,22 +1171,220 @@ async fn test_deletion_vectors_with_encryption() -> DeltaResult<()> {
     wrong_kms_table.load().await?;
     let ctx2 = SessionContext::new();
     ctx2.register_table("dv_wrong", wrong_kms_table.table_provider().await?)?;
-    let wrong_scan: datafusion::error::Result<_> = async {
-        ctx2.sql("SELECT id FROM dv_wrong")
+    let wrong_scan: datafusion::error::Result<_> =
+        async { ctx2.sql("SELECT id FROM dv_wrong").await?.collect().await }.await;
+    assert!(wrong_scan.is_err());
+
+    let wrong_cdf =
+        DeltaCdfTableProvider::try_new(wrong_kms_table.scan_cdf().with_starting_version(2))?;
+    let wrong_cdf_scan: datafusion::error::Result<_> =
+        async { ctx2.read_table(Arc::new(wrong_cdf))?.collect().await }.await;
+    assert!(wrong_cdf_scan.is_err());
+
+    Ok(())
+}
+
+/// Mock [`EncryptionFactory`] that enforces a required `key_id` entry in
+/// [`EncryptionFactoryOptions`] on every encrypt and decrypt call.
+#[derive(Debug, Default)]
+struct OptionsRequiredKmsClient {
+    inner: MockKmsClient,
+    expected_key_id: String,
+    encrypt_calls: Mutex<usize>,
+    decrypt_calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl EncryptionFactory for OptionsRequiredKmsClient {
+    async fn get_file_encryption_properties(
+        &self,
+        config: &EncryptionFactoryOptions,
+        schema: &Arc<Schema>,
+        file_path: &Path,
+    ) -> datafusion::error::Result<Option<Arc<FileEncryptionProperties>>> {
+        if config.options.get("key_id").map(String::as_str) != Some(self.expected_key_id.as_str()) {
+            return Err(DataFusionError::Execution(format!(
+                "missing or wrong key_id option on encrypt: {:?}",
+                config.options
+            )));
+        }
+        *self.encrypt_calls.lock().unwrap() += 1;
+        self.inner
+            .get_file_encryption_properties(config, schema, file_path)
+            .await
+    }
+
+    async fn get_file_decryption_properties(
+        &self,
+        config: &EncryptionFactoryOptions,
+        file_path: &Path,
+    ) -> datafusion::error::Result<Option<Arc<FileDecryptionProperties>>> {
+        if config.options.get("key_id").map(String::as_str) != Some(self.expected_key_id.as_str()) {
+            return Err(DataFusionError::Execution(format!(
+                "missing or wrong key_id option on decrypt: {:?}",
+                config.options
+            )));
+        }
+        *self.decrypt_calls.lock().unwrap() += 1;
+        self.inner
+            .get_file_decryption_properties(config, file_path)
+            .await
+    }
+}
+
+/// Custom [`EncryptionFactoryOptions`] passed to `with_encryption_factory` must be forwarded
+/// consistently across writes, regular scans, DV preflight scans, and CDF scans.
+#[tokio::test]
+async fn test_encryption_factory_options_forwarded() -> DeltaResult<()> {
+    use delta_kernel::actions::deletion_vector_writer::{
+        KernelDeletionVector, StreamingDeletionVectorWriter,
+    };
+    use deltalake_core::kernel::transaction::CommitBuilder;
+    use deltalake_core::kernel::{Action, Add, DeletionVectorDescriptor, StorageType};
+    use deltalake_core::protocol::DeltaOperation;
+
+    let temp_dir = TempDir::new().unwrap();
+    let uri = temp_dir.path().to_str().unwrap();
+    let url = Url::parse(&format!("file://{uri}")).unwrap();
+
+    let kms = Arc::new(OptionsRequiredKmsClient {
+        inner: MockKmsClient::new(),
+        expected_key_id: "table-master-key-1".to_string(),
+        encrypt_calls: Mutex::new(0),
+        decrypt_calls: Mutex::new(0),
+    });
+    let factory: EncryptionFactoryRef = kms.clone();
+
+    let mut options = EncryptionFactoryOptions::default();
+    options
+        .options
+        .insert("key_id".to_string(), "table-master-key-1".to_string());
+
+    let table = DeltaTableBuilder::from_url(url.clone())?
+        .with_encryption_factory(Arc::clone(&factory), Some(options.clone()))
+        .build()?
+        .create()
+        .with_columns(vec![StructField::new(
+            "id".to_string(),
+            DataType::Primitive(PrimitiveType::Integer),
+            false,
+        )])
+        .with_configuration_property(TableProperty::EnableDeletionVectors, Some("true"))
+        .with_configuration_property(TableProperty::EnableChangeDataFeed, Some("true"))
+        .await?;
+
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        ArrowDataType::Int32,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from_iter_values(0..4))])?;
+    let table = table.write(vec![batch]).await?;
+    assert_eq!(*kms.encrypt_calls.lock().unwrap(), 1);
+
+    // Attach a deletion vector so both DV preflight and CDF DV paths exercise decryption options.
+    let dv_path = temp_dir.path().join("dv.bin");
+    let mut dv_file = fs::File::create(&dv_path)?;
+    let mut dv_writer = StreamingDeletionVectorWriter::new(&mut dv_file);
+    let mut dv = KernelDeletionVector::new();
+    dv.add_deleted_row_indexes([2]);
+    let written = dv_writer.write_deletion_vector(dv)?;
+    dv_writer.finalize()?;
+
+    let file_view = table
+        .snapshot()?
+        .log_data()
+        .into_iter()
+        .next()
+        .expect("expected one active data file");
+    let remove = file_view.remove_action(true);
+    let add_with_dv = Add {
+        path: file_view.path().to_string(),
+        partition_values: HashMap::new(),
+        size: file_view.size(),
+        modification_time: file_view.modification_time(),
+        data_change: true,
+        stats: file_view.stats(),
+        tags: None,
+        deletion_vector: Some(DeletionVectorDescriptor {
+            storage_type: StorageType::AbsolutePath,
+            path_or_inline_dv: Url::from_file_path(&dv_path).unwrap().to_string(),
+            offset: Some(written.offset as i32),
+            size_in_bytes: written.size_in_bytes as i32,
+            cardinality: 1,
+        }),
+        base_row_id: None,
+        default_row_commit_version: None,
+        clustering_provider: None,
+    };
+    CommitBuilder::default()
+        .with_actions(vec![Action::Remove(remove), Action::Add(add_with_dv)])
+        .build(
+            Some(table.snapshot()?),
+            table.log_store(),
+            DeltaOperation::Delete { predicate: None },
+        )
+        .await?;
+
+    // Regular scan + DV preflight with matching options must succeed.
+    let mut reopened = DeltaTableBuilder::from_url(url.clone())?
+        .with_encryption_factory(Arc::clone(&factory), Some(options.clone()))
+        .build()?;
+    reopened.load().await?;
+    let ctx = SessionContext::new();
+    ctx.register_table("opts_tbl", reopened.table_provider().await?)?;
+    let batches = ctx
+        .sql("SELECT id FROM opts_tbl ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_sorted_eq!(
+        [
+            "+----+", "| id |", "+----+", "| 0  |", "| 1  |", "| 3  |", "+----+",
+        ],
+        &batches
+    );
+
+    // CDF scan with matching options must succeed.
+    let provider = DeltaCdfTableProvider::try_new(reopened.scan_cdf().with_starting_version(2))?;
+    ctx.register_table("opts_cdf", Arc::new(provider))?;
+    let cdf_batches = ctx
+        .sql("SELECT id, _change_type FROM opts_cdf")
+        .await?
+        .collect()
+        .await?;
+    assert_batches_sorted_eq!(
+        [
+            "+----+--------------+",
+            "| id | _change_type |",
+            "+----+--------------+",
+            "| 2  | delete       |",
+            "+----+--------------+",
+        ],
+        &cdf_batches
+    );
+    assert!(*kms.decrypt_calls.lock().unwrap() > 0);
+
+    // Opening the same factory with `None` options must fail on scan and CDF.
+    let mut missing_opts = DeltaTableBuilder::from_url(url)?
+        .with_encryption_factory(Arc::clone(&factory), None)
+        .build()?;
+    missing_opts.load().await?;
+    let ctx2 = SessionContext::new();
+    ctx2.register_table("missing_opts", missing_opts.table_provider().await?)?;
+    let scan_res: datafusion::error::Result<_> = async {
+        ctx2.sql("SELECT id FROM missing_opts")
             .await?
             .collect()
             .await
     }
     .await;
-    assert!(wrong_scan.is_err());
+    assert!(scan_res.is_err());
 
-    let wrong_cdf =
-        DeltaCdfTableProvider::try_new(wrong_kms_table.scan_cdf().with_starting_version(2))?;
-    let wrong_cdf_scan: datafusion::error::Result<_> = async {
-        ctx2.read_table(Arc::new(wrong_cdf))?.collect().await
-    }
-    .await;
-    assert!(wrong_cdf_scan.is_err());
+    let bad_cdf = DeltaCdfTableProvider::try_new(missing_opts.scan_cdf().with_starting_version(2))?;
+    let cdf_res: datafusion::error::Result<_> =
+        async { ctx2.read_table(Arc::new(bad_cdf))?.collect().await }.await;
+    assert!(cdf_res.is_err());
 
     Ok(())
 }
