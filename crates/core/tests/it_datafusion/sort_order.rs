@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int64Type, TimestampMicrosecondType};
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow_array::types::{Date32Type, Int64Type, TimestampMicrosecondType};
+use arrow_array::{
+    Array, Date32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::physical_plan::displayable;
 use deltalake_core::DeltaTable;
@@ -3335,5 +3337,234 @@ async fn delta_table_assumed_disjoint_reaches_through_a_projection() -> TestResu
     }
     assert_eq!(keys.len(), 2 * 17);
     assert_sorted(&keys, "(date, time)");
+    Ok(())
+}
+
+/// When a filter pushed into the parquet scan pins the leading declared sort
+/// column to a constant value (`day = DATE ...`), DataFusion's
+/// `FileScanConfig` records the column as a constant in its equivalence group
+/// and strips it from `oeq_class`. `DeltaScanExec` must carry that equivalence
+/// information across to its output properties; otherwise, when the file is
+/// split across byte ranges, `PushdownSort` delegates to the parquet scan
+/// (which returns `Exact`), leaving a `SortPreservingMergeExec` on the full
+/// sort order that fails `SanityCheckPlan`.
+#[tokio::test]
+async fn delta_table_constant_filter_on_leading_sort_column_across_byte_ranges() -> TestResult<()> {
+    let mut table = DeltaTable::new_in_memory()
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "day".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Date),
+                false,
+            ),
+            StructField::new(
+                "timestamp".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::TimestampNtz),
+                false,
+            ),
+            StructField::new(
+                "id".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Long),
+                false,
+            ),
+        ])
+        .await?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("day", DataType::Date32, false),
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
+        Field::new("id", DataType::Int64, false),
+    ]));
+
+    // 2026-11-25 is 20782 days since 1970-01-01.
+    let target_day: i32 = 20_782;
+    let rows_per_day: i64 = 200;
+    for day in [target_day, target_day + 1] {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Date32Array::from(vec![day; rows_per_day as usize])),
+                Arc::new(TimestampMicrosecondArray::from_iter_values(
+                    (0..rows_per_day).map(|i| (i / 2) * 1_000_000),
+                )),
+                Arc::new(Int64Array::from_iter_values(0..rows_per_day)),
+            ],
+        )?;
+        table = table
+            .write(vec![batch])
+            .with_save_mode(SaveMode::Append)
+            .await?;
+    }
+
+    let (rendered, batches) = run_query(
+        &table,
+        &[
+            FileSortColumn::asc("day"),
+            FileSortColumn::asc("timestamp"),
+            FileSortColumn::asc("id"),
+        ],
+        &[
+            ("datafusion.execution.target_partitions", "4"),
+            ("datafusion.optimizer.repartition_file_min_size", "1"),
+        ],
+        r#"SELECT day, "timestamp", id FROM test_table WHERE day = DATE '2026-11-25' ORDER BY day, "timestamp", id"#,
+    )
+    .await?;
+
+    assert!(
+        rendered.contains(".parquet:0..") && rendered.contains("4 groups"),
+        "expected the day's file split into four byte-range groups:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("SortExec"),
+        "expected no SortExec in plan:\n{rendered}"
+    );
+
+    let mut keys = Vec::new();
+    for batch in &batches {
+        let days = batch.column(0).as_primitive::<Date32Type>().values();
+        let timestamps = batch
+            .column(1)
+            .as_primitive::<TimestampMicrosecondType>()
+            .values();
+        let ids = batch.column(2).as_primitive::<Int64Type>().values();
+        for row in 0..batch.num_rows() {
+            assert_eq!(days[row], target_day);
+            keys.push((days[row], timestamps[row], ids[row]));
+        }
+    }
+    assert_eq!(keys.len(), rows_per_day as usize);
+    assert_sorted(&keys, "(day, timestamp, id)");
+    Ok(())
+}
+
+/// Companion to [`delta_table_constant_filter_on_leading_sort_column_across_byte_ranges`]:
+/// a column-to-column equality filter (`WHERE b = a`) puts `{b, a}` into the
+/// parquet scan's equivalence group with `b` as the canonical representative,
+/// rewriting its projected `oeq_class` from `[a ASC, c ASC]` to `[b ASC, c ASC]`
+/// without adding any constants. `DeltaScanExec` must project the full
+/// `EquivalenceProperties` (not just `constants()`), otherwise the same
+/// `PushdownSort` → `SanityCheckPlan` mismatch occurs when a file is read as
+/// several byte ranges, and projecting away `b` drops the ordering altogether.
+#[tokio::test]
+async fn delta_table_column_equality_filter_on_leading_sort_column_across_byte_ranges()
+-> TestResult<()> {
+    let mut table = DeltaTable::new_in_memory()
+        .create()
+        .with_columns(vec![
+            StructField::new(
+                "a".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Long),
+                false,
+            ),
+            StructField::new(
+                "b".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Long),
+                false,
+            ),
+            StructField::new(
+                "c".to_string(),
+                DeltaDataType::Primitive(PrimitiveType::Long),
+                false,
+            ),
+        ])
+        .await?;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("c", DataType::Int64, false),
+    ]));
+
+    let num_rows: i64 = 200;
+    let a_vals: Vec<i64> = (0..num_rows).map(|i| i / 2).collect();
+    let b_vals: Vec<i64> = (0..num_rows)
+        .map(|i| if i % 2 == 0 { i / 2 } else { i / 2 + 1000 })
+        .collect();
+    let c_vals: Vec<i64> = (0..num_rows).collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(a_vals)),
+            Arc::new(Int64Array::from(b_vals)),
+            Arc::new(Int64Array::from(c_vals)),
+        ],
+    )?;
+    table = table
+        .write(vec![batch])
+        .with_save_mode(SaveMode::Append)
+        .await?;
+
+    let options = &[
+        ("datafusion.execution.target_partitions", "4"),
+        ("datafusion.optimizer.repartition_file_min_size", "1"),
+    ];
+    let sort_order = &[FileSortColumn::asc("a"), FileSortColumn::asc("c")];
+
+    // Both `a` and `b` in the output schema: `input.oeq_class` has `[b ASC, c ASC]`,
+    // so dropping `{b, a}` from `eq_group` fails `SanityCheckPlan` on `ORDER BY a, c`.
+    let (rendered, batches) = run_query(
+        &table,
+        sort_order,
+        options,
+        "SELECT a, b, c FROM test_table WHERE b = a ORDER BY a, c",
+    )
+    .await?;
+
+    assert!(
+        rendered.contains(".parquet:0..") && rendered.contains("4 groups"),
+        "expected the file split into four byte-range groups:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("SortExec"),
+        "expected no SortExec in plan:\n{rendered}"
+    );
+
+    let mut keys = Vec::new();
+    for batch in &batches {
+        let a = batch.column(0).as_primitive::<Int64Type>().values();
+        let b = batch.column(1).as_primitive::<Int64Type>().values();
+        let c = batch.column(2).as_primitive::<Int64Type>().values();
+        for row in 0..batch.num_rows() {
+            assert_eq!(a[row], b[row]);
+            keys.push((a[row], c[row]));
+        }
+    }
+    assert_eq!(keys.len(), (num_rows / 2) as usize);
+    assert_sorted(&keys, "(a, c)");
+
+    // `b` only in the filter, not projected in the output schema: projecting the
+    // full `EquivalenceProperties` still recovers `[a ASC, c ASC]` through `b = a`.
+    let (rendered_proj, batches_proj) = run_query(
+        &table,
+        sort_order,
+        options,
+        "SELECT a, c FROM test_table WHERE b = a ORDER BY a, c",
+    )
+    .await?;
+
+    assert!(
+        rendered_proj.contains(".parquet:0..") && rendered_proj.contains("4 groups"),
+        "expected the file split into four byte-range groups:\n{rendered_proj}"
+    );
+    assert!(
+        !rendered_proj.contains("SortExec"),
+        "expected no SortExec in projected plan:\n{rendered_proj}"
+    );
+
+    let mut proj_keys = Vec::new();
+    for batch in &batches_proj {
+        let a = batch.column(0).as_primitive::<Int64Type>().values();
+        let c = batch.column(1).as_primitive::<Int64Type>().values();
+        for row in 0..batch.num_rows() {
+            proj_keys.push((a[row], c[row]));
+        }
+    }
+    assert_eq!(proj_keys, keys);
     Ok(())
 }
