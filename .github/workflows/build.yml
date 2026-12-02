@@ -75,6 +75,9 @@ jobs:
       - name: Spot-check build for native-tls features
         run: cargo build --profile=ci --package deltalake --no-default-features --features azure,datafusion,s3-native-tls,gcs,glue
 
+      - name: Run the encryption example
+        run: cargo run --profile=ci --package deltalake --features encryption --example basic_operations_encryption
+
   test:
     name: Unit Tests
     needs: test-matrix
@@ -84,7 +87,7 @@ jobs:
         os: ${{ fromJSON(needs.test-matrix.outputs.targets) }}
     runs-on: ${{ matrix.os }}
     env:
-      DEFAULT_FEATURES: "datafusion"
+      DEFAULT_FEATURES: "datafusion,encryption"
       CARGO_LLVM_COV_RUSTC_WRAPPER: "sccache"
       NEXTEST_PROFILE: "ci"
       # Merge profiles per binary to keep Windows coverage within runner disk space.
