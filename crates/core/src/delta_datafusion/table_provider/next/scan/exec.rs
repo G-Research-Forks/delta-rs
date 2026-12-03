@@ -18,10 +18,11 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::error::{DataFusionError, Result};
 use datafusion::common::stats::Precision;
 use datafusion::common::{
-    ColumnStatistics, HashMap, internal_datafusion_err, internal_err, plan_err,
+    ColumnStatistics, Constraints, HashMap, internal_datafusion_err, internal_err, plan_err,
 };
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::{ProjectionMapping, ProjectionTargets};
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexOrdering, Partitioning, PhysicalSortExpr,
@@ -116,22 +117,45 @@ fn input_to_logical_column_name(scan_plan: &KernelScanPlan, physical_name: &str)
     }
 }
 
-/// Derive the orderings this exec's output satisfies from the orderings of its
-/// input. The per-file kernel transforms (partition value injection, column
-/// mapping, deletion vector filtering) preserve row order, so any input
-/// ordering whose columns survive into the output schema carries over,
-/// possibly truncated to a prefix.
-fn derive_output_orderings(
+/// Project the input's equivalence properties (orderings, constants, and
+/// column/expression equivalences) into this exec's logical output schema.
+///
+/// The per-file kernel transforms (partition value injection, column mapping,
+/// deletion vector filtering) preserve row order and the values of surviving
+/// parquet columns, so any input column that maps unchanged in type into the
+/// output schema carries its orderings, constants, and equivalences over.
+fn project_input_equivalence_properties(
     scan_plan: &KernelScanPlan,
     input: &Arc<dyn ExecutionPlan>,
-) -> Vec<LexOrdering> {
-    input
+) -> EquivalenceProperties {
+    let input_schema = input.schema();
+    let output_schema = &scan_plan.contract.output_schema;
+    let mapping: ProjectionMapping = input_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter_map(|(input_idx, input_field)| {
+            let logical_name = input_to_logical_column_name(scan_plan, input_field.name())?;
+            let output_idx = output_schema.index_of(&logical_name).ok()?;
+            let output_field = output_schema.field(output_idx);
+            if input_field.data_type() != output_field.data_type() {
+                return None;
+            }
+            let source: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new(input_field.name(), input_idx));
+            let target: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&logical_name, output_idx));
+            Some((source, ProjectionTargets::from(vec![(target, output_idx)])))
+        })
+        .collect();
+    let mut eq_properties = input
         .properties()
         .equivalence_properties()
-        .oeq_class()
-        .iter()
-        .filter_map(|ordering| map_ordering_to_output(scan_plan, ordering))
-        .collect()
+        .project(&mapping, Arc::clone(output_schema));
+    // `EquivalenceProperties::project` projects constraints assuming `mapping`
+    // covers contiguous output indices `0..N`, which does not hold when Delta
+    // injects partition or metadata columns into `output_schema`.
+    eq_properties.set_constraints(Constraints::default());
+    eq_properties
 }
 
 /// Rewrite an ordering over the input's physical columns as one over this
@@ -471,27 +495,31 @@ impl DeltaScanExec {
         }
     }
 
-    /// Build [`PlanProperties`], optionally advertising a pushed-down output
-    /// ordering ahead of the orderings derived from the input.
+    /// Build [`PlanProperties`], projecting the input's equivalence properties
+    /// (orderings, constants, and column equivalences) into the logical output
+    /// schema and optionally advertising a pushed-down or assumed ordering
+    /// ahead of the orderings derived from the input.
     fn build_properties(
         scan_plan: &KernelScanPlan,
         input: &Arc<dyn ExecutionPlan>,
         pushed: Option<&PushedSort>,
         assumed_ordering: Option<&LexOrdering>,
     ) -> Arc<PlanProperties> {
-        let mut orderings = Vec::new();
-        if let Some(pushed) = pushed {
-            orderings.push(pushed.ordering.clone());
+        let mut eq_properties = project_input_equivalence_properties(scan_plan, input);
+        if pushed.is_some() || assumed_ordering.is_some() {
+            let projected_orderings: Vec<LexOrdering> =
+                eq_properties.oeq_class().iter().cloned().collect();
+            eq_properties.clear_orderings();
+            if let Some(pushed) = pushed {
+                eq_properties.add_ordering(pushed.ordering.clone());
+            }
+            if let Some(assumed) = assumed_ordering {
+                eq_properties.add_ordering(assumed.clone());
+            }
+            eq_properties.add_orderings(projected_orderings);
         }
-        if let Some(assumed) = assumed_ordering {
-            orderings.push(assumed.clone());
-        }
-        orderings.extend(derive_output_orderings(scan_plan, input));
         Arc::new(PlanProperties::new(
-            EquivalenceProperties::new_with_orderings(
-                Arc::clone(&scan_plan.contract.output_schema),
-                orderings,
-            ),
+            eq_properties,
             input.properties().partitioning.clone(),
             input.properties().emission_type,
             input.properties().boundedness,
@@ -538,11 +566,27 @@ impl DeltaScanExec {
         ) else {
             return Ok(SortOrderPushdownResult::Unsupported);
         };
-        // Push down the sort to the child, rebuilding this exec's input with the re-ordered result
-        Ok(self
-            .input
-            .try_pushdown_sort(&child_order)?
-            .map(|inner| self.with_input(inner, None, None)))
+        // Push down the sort to the child, rebuilding this exec's input with the re-ordered result.
+        // Only relay `Exact` when the rebuilt exec's own properties satisfy `order`; otherwise
+        // downgrade to `Inexact` so `PushdownSort` keeps the `SortExec` above us.
+        match self.input.try_pushdown_sort(&child_order)? {
+            SortOrderPushdownResult::Exact { inner } => {
+                let rebuilt = self.with_input(inner, None, None);
+                if rebuilt
+                    .properties()
+                    .equivalence_properties()
+                    .ordering_satisfy(order.iter().cloned())?
+                {
+                    Ok(SortOrderPushdownResult::Exact { inner: rebuilt })
+                } else {
+                    Ok(SortOrderPushdownResult::Inexact { inner: rebuilt })
+                }
+            }
+            SortOrderPushdownResult::Inexact { inner } => Ok(SortOrderPushdownResult::Inexact {
+                inner: self.with_input(inner, None, None),
+            }),
+            SortOrderPushdownResult::Unsupported => Ok(SortOrderPushdownResult::Unsupported),
+        }
     }
 
     /// Rebuild this exec around a new input plan, recomputing plan properties.
